@@ -6,6 +6,7 @@
 //! assigned by the server) and addressed locally by `inode` (allocated
 //! here). The store is the layer that maps between the two.
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -25,7 +26,7 @@ use crate::punk_fs::{
     self, FsyncFileRequest, GetAttrRequest, ListDirectoryRequest, ReadFileRequest, ReadLinkRequest,
     SetAttrRequest, StatFsRequest, WriteFileRequest,
 };
-use crate::telemetry::OperationContext;
+use crate::telemetry::{Completion, OperationContext};
 mod description;
 mod local;
 pub use description::FileDescription;
@@ -298,6 +299,98 @@ pub struct Store {
 }
 
 type DataClient = PunkFsClient<InterceptedService<Channel, Target>>;
+
+struct RpcEvent<'a> {
+    ctx: &'a OperationContext,
+    op: &'static str,
+    node: &'a str,
+    peer: &'a str,
+    path: Option<&'a str>,
+    guid: Option<&'a str>,
+}
+
+impl<'a> RpcEvent<'a> {
+    fn new(
+        ctx: &'a OperationContext,
+        op: &'static str,
+        node: &'a str,
+        peer: &'a str,
+        path: Option<&'a str>,
+    ) -> Self {
+        Self {
+            ctx,
+            op,
+            node,
+            peer,
+            path,
+            guid: None,
+        }
+    }
+
+    fn with_guid(mut self, guid: &'a str) -> Self {
+        self.guid = Some(guid);
+        self
+    }
+
+    fn finish(
+        &self,
+        completion: Completion,
+        result: &'static str,
+        bytes: Option<u64>,
+        code: Option<tonic::Code>,
+    ) {
+        completion.finish(
+            self.ctx,
+            "rpc_client",
+            self.op,
+            self.node,
+            result,
+            |event| {
+                event.peer_node = Some(self.peer.into());
+                event.path = self.path.map(str::to_owned);
+                event.guid = self.guid.map(str::to_owned);
+                event.bytes = bytes;
+                event.grpc_code = code;
+            },
+        );
+    }
+}
+
+// A dropped in-flight RPC is neither a success nor a transport error. In
+// particular, the listing fanout deadline aborts requests still on the wire.
+struct RpcCompletion<'a> {
+    timer: Option<Completion>,
+    event: RpcEvent<'a>,
+}
+
+impl Drop for RpcCompletion<'_> {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            self.event.finish(timer, "cancelled", None, None);
+        }
+    }
+}
+
+async fn rpc<T>(
+    future: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    timer: Option<Completion>,
+    event: RpcEvent<'_>,
+    bytes: impl FnOnce(&T) -> Option<u64>,
+) -> Result<tonic::Response<T>, tonic::Status> {
+    let mut completion = RpcCompletion { timer, event };
+    let response = future.await;
+    if let Some(timer) = completion.timer.take() {
+        match &response {
+            Ok(value) => completion
+                .event
+                .finish(timer, "ok", bytes(value.get_ref()), None),
+            Err(status) => completion
+                .event
+                .finish(timer, "error", None, Some(status.code())),
+        }
+    }
+    response
+}
 
 /// A backing node's route and when it last answered.
 struct NodeConn {
@@ -770,10 +863,28 @@ impl Store {
                 }
                 let mut client = conn.client.clone();
                 let request = ctx.request(ListDirectoryRequest { path: dir.into() });
+                let request_ctx = ctx.clone();
+                let caller = self.node.node_id.clone();
+                let peer = conn.node_id.clone();
                 let permits = permits.clone();
                 tasks.spawn(async move {
                     let _permit = permits.acquire().await.expect("semaphore remains open");
-                    (index, client.list_directory(request).await)
+                    let completion = Completion::start();
+                    let event_path = completion.as_ref().map(|_| request.get_ref().path.clone());
+                    let answer = rpc(
+                        client.list_directory(request),
+                        completion,
+                        RpcEvent::new(
+                            &request_ctx,
+                            "list_directory",
+                            &caller,
+                            &peer,
+                            event_path.as_deref(),
+                        ),
+                        |_| None,
+                    )
+                    .await;
+                    (index, answer)
                 });
             }
             let mut answers: Vec<_> = (0..nodes.len()).map(|_| None).collect();
@@ -869,13 +980,15 @@ impl Store {
         path: &str,
     ) -> Result<(String, FileAttrData), StoreError> {
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        let resp = self
-            .rt
-            .block_on(client.get_attr(ctx.request(GetAttrRequest {
+        let resp = self.rt.block_on(rpc(
+            client.get_attr(ctx.request(GetAttrRequest {
                 path: path.to_owned(),
                 ..Default::default()
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "get_attr", self.node_id(), &node_id, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
         Ok((
             node_id,
@@ -1244,9 +1357,14 @@ impl StoreApi for Store {
         let (node_id, mut client) = self.client_for(ctx, path)?;
         let response = self
             .rt
-            .block_on(client.read_link(ctx.request(ReadLinkRequest {
-                path: path.to_owned(),
-            })))
+            .block_on(rpc(
+                client.read_link(ctx.request(ReadLinkRequest {
+                    path: path.to_owned(),
+                })),
+                Completion::start(),
+                RpcEvent::new(ctx, "read_link", self.node_id(), &node_id, Some(path)),
+                |_| None,
+            ))
             .map_err(|status| {
                 if status.code() == tonic::Code::InvalidArgument
                     && status.message() == "not a symlink"
@@ -1293,9 +1411,11 @@ impl StoreApi for Store {
         let entry = self
             .catalog_inode_in(ctx, inode)?
             .ok_or(StoreError::NotFound)?;
+        ctx.observe_path(&entry.path);
         if self.has_conflict(&entry.path) {
             return Err(StoreError::Local(libc::EIO));
         }
+        ctx.observe_object(&entry.path, &entry.guid, &entry.node_id);
         if let Some(local) = &self.local
             && entry.node_id == self.node_id()
         {
@@ -1305,20 +1425,28 @@ impl StoreApi for Store {
         self.require_reachable(ctx, &entry.path)?;
         let conn = self.conn_for(&entry.node_id)?;
         let mut client = conn.client.clone();
-        let response = self
-            .rt
-            .block_on(client.open_file(ctx.request(punk_fs::OpenFileRequest {
-                path: entry.path,
-                guid: entry.guid,
+        let path = entry.path;
+        let guid = entry.guid;
+        let response = self.rt.block_on(rpc(
+            client.open_file(ctx.request(punk_fs::OpenFileRequest {
+                path: path.clone(),
+                guid: guid.clone(),
                 flags,
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "open_file", self.node_id(), &conn.node_id, Some(&path))
+                .with_guid(&guid),
+            |_| None,
+        ))?;
         conn.touch();
         FileDescription::remote(
             conn,
             self.rt.clone(),
             self.control.get().cloned(),
             response.into_inner().handle,
+            self.node.node_id.clone(),
+            path,
+            guid,
         )
     }
 
@@ -1334,17 +1462,23 @@ impl StoreApi for Store {
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        let resp = self
+        let data = self
             .rt
-            .block_on(client.read_file(ctx.request(ReadFileRequest {
-                path: path.to_owned(),
-                offset,
-                length: size,
-                ..Default::default()
-            })))
-            .map_err(StoreError::from)?;
+            .block_on(rpc(
+                client.read_file(ctx.request(ReadFileRequest {
+                    path: path.to_owned(),
+                    offset,
+                    length: size,
+                    ..Default::default()
+                })),
+                Completion::start(),
+                RpcEvent::new(ctx, "read_file", self.node_id(), &node_id, Some(path)),
+                |value| Some(value.data.len() as u64),
+            ))?
+            .into_inner()
+            .data;
         self.conn_for(&node_id)?.touch();
-        Ok(resp.into_inner().data)
+        Ok(data)
     }
 
     fn write_in(
@@ -1359,17 +1493,23 @@ impl StoreApi for Store {
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        let resp = self
+        let written = self
             .rt
-            .block_on(client.write_file(ctx.request(WriteFileRequest {
-                path: path.to_owned(),
-                offset,
-                data: data.to_vec(),
-                ..Default::default()
-            })))
-            .map_err(StoreError::from)?;
+            .block_on(rpc(
+                client.write_file(ctx.request(WriteFileRequest {
+                    path: path.to_owned(),
+                    offset,
+                    data: data.to_vec(),
+                    ..Default::default()
+                })),
+                Completion::start(),
+                RpcEvent::new(ctx, "write_file", self.node_id(), &node_id, Some(path)),
+                |value| Some(value.written as u64),
+            ))?
+            .into_inner()
+            .written;
         self.conn_for(&node_id)?.touch();
-        Ok(resp.into_inner().written)
+        Ok(written)
     }
 
     fn fsync_in(
@@ -1383,13 +1523,16 @@ impl StoreApi for Store {
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        self.rt
-            .block_on(client.fsync_file(ctx.request(FsyncFileRequest {
+        self.rt.block_on(rpc(
+            client.fsync_file(ctx.request(FsyncFileRequest {
                 path: path.to_owned(),
                 datasync,
                 ..Default::default()
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "fsync_file", self.node_id(), &node_id, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
         Ok(())
     }
@@ -1411,10 +1554,12 @@ impl StoreApi for Store {
             value: vec![],
             flags: 0,
         };
-        let response = self
-            .rt
-            .block_on(client.get_xattr(ctx.request(request)))
-            .map_err(StoreError::from)?;
+        let response = self.rt.block_on(rpc(
+            client.get_xattr(ctx.request(request)),
+            Completion::start(),
+            RpcEvent::new(ctx, "get_xattr", self.node_id(), &node, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node)?.touch();
         Ok(response.into_inner().value)
     }
@@ -1430,10 +1575,12 @@ impl StoreApi for Store {
             value: vec![],
             flags: 0,
         };
-        let response = self
-            .rt
-            .block_on(client.list_xattr(ctx.request(request)))
-            .map_err(StoreError::from)?;
+        let response = self.rt.block_on(rpc(
+            client.list_xattr(ctx.request(request)),
+            Completion::start(),
+            RpcEvent::new(ctx, "list_xattr", self.node_id(), &node, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node)?.touch();
         Ok(response.into_inner().value)
     }
@@ -1456,9 +1603,12 @@ impl StoreApi for Store {
             value: value.into(),
             flags,
         };
-        self.rt
-            .block_on(client.set_xattr(ctx.request(request)))
-            .map_err(StoreError::from)?;
+        self.rt.block_on(rpc(
+            client.set_xattr(ctx.request(request)),
+            Completion::start(),
+            RpcEvent::new(ctx, "set_xattr", self.node_id(), &node, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node)?.touch();
         Ok(())
     }
@@ -1479,9 +1629,12 @@ impl StoreApi for Store {
             value: vec![],
             flags: 0,
         };
-        self.rt
-            .block_on(client.remove_xattr(ctx.request(request)))
-            .map_err(StoreError::from)?;
+        self.rt.block_on(rpc(
+            client.remove_xattr(ctx.request(request)),
+            Completion::start(),
+            RpcEvent::new(ctx, "remove_xattr", self.node_id(), &node, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node)?.touch();
         Ok(())
     }
@@ -1498,9 +1651,8 @@ impl StoreApi for Store {
         self.require_reachable(ctx, path)?;
         let expected = self.catalog_path_in(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        let resp = self
-            .rt
-            .block_on(client.set_attr(ctx.request(SetAttrRequest {
+        let resp = self.rt.block_on(rpc(
+            client.set_attr(ctx.request(SetAttrRequest {
                 path: path.to_owned(),
                 mode: changes.mode,
                 size: changes.size,
@@ -1511,8 +1663,11 @@ impl StoreApi for Store {
                 accessed_nanos: changes.accessed_nanos,
                 modified_nanos: changes.modified_nanos,
                 ..Default::default()
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "set_attr", self.node_id(), &node_id, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
 
         let attr = attr_from_proto(resp.into_inner().attr.unwrap_or_default());
@@ -1540,10 +1695,13 @@ impl StoreApi for Store {
         let nodes = self.nodes.read().unwrap().clone();
         for conn in nodes {
             let mut client = conn.client.clone();
-            if let Ok(answer) = self
-                .rt
-                .block_on(client.stat_fs(ctx.request(StatFsRequest {})))
-            {
+            let answer = self.rt.block_on(rpc(
+                client.stat_fs(ctx.request(StatFsRequest {})),
+                Completion::start(),
+                RpcEvent::new(ctx, "stat_fs", self.node_id(), &conn.node_id, None),
+                |_| None,
+            ));
+            if let Ok(answer) = answer {
                 conn.touch();
                 resp = Some(answer.into_inner());
                 break;
@@ -1579,11 +1737,14 @@ impl StoreApi for Store {
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        self.rt
-            .block_on(client.remove_file(ctx.request(punk_fs::RemoveFileRequest {
+        self.rt.block_on(rpc(
+            client.remove_file(ctx.request(punk_fs::RemoveFileRequest {
                 path: path.to_owned(),
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "remove_file", self.node_id(), &node_id, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
         self.after_mutation(ctx, path, &node_id)?;
         Ok(())
@@ -1595,11 +1756,14 @@ impl StoreApi for Store {
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
-        self.rt
-            .block_on(client.remove_dir(ctx.request(punk_fs::RemoveDirRequest {
+        self.rt.block_on(rpc(
+            client.remove_dir(ctx.request(punk_fs::RemoveDirRequest {
                 path: path.to_owned(),
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "remove_dir", self.node_id(), &node_id, Some(path)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
         self.after_mutation(ctx, path, &node_id)?;
         Ok(())
@@ -1637,13 +1801,16 @@ impl StoreApi for Store {
         self.require_reachable(ctx, old)?;
         let (node_id, mut client) = self.client_for(ctx, old)?;
         self.validate_owner_rename_in(ctx, old, new, &node_id)?;
-        self.rt
-            .block_on(client.rename(ctx.request(punk_fs::RenameRequest {
+        self.rt.block_on(rpc(
+            client.rename(ctx.request(punk_fs::RenameRequest {
                 old_path: old.to_owned(),
                 new_path: new.to_owned(),
                 flags: flags.bits(),
-            })))
-            .map_err(StoreError::from)?;
+            })),
+            Completion::start(),
+            RpcEvent::new(ctx, "rename", self.node_id(), &node_id, Some(old)),
+            |_| None,
+        ))?;
         self.conn_for(&node_id)?.touch();
 
         self.after_rename(ctx, old, new, &node_id, flags)
@@ -1703,10 +1870,15 @@ impl Store {
         let mut client = conn.client.clone();
         let alive = self
             .rt
-            .block_on(client.get_attr(ctx.request(GetAttrRequest {
-                path: path.to_owned(),
-                ..Default::default()
-            })))
+            .block_on(rpc(
+                client.get_attr(ctx.request(GetAttrRequest {
+                    path: path.to_owned(),
+                    ..Default::default()
+                })),
+                Completion::start(),
+                RpcEvent::new(ctx, "get_attr", self.node_id(), &node_id, Some(path)),
+                |_| None,
+            ))
             .is_ok();
         if alive {
             conn.touch();

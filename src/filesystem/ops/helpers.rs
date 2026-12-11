@@ -89,7 +89,32 @@ pub(crate) fn attr_or_not_found(
     let entry = store
         .catalog_inode_in(ctx, inode)?
         .ok_or(OpError::NotFound)?;
+    observe_entry(ctx, &entry);
     Ok(attr_from(inode, &entry.attr, uid, gid))
+}
+
+pub(crate) fn observe_entry(
+    ctx: &crate::telemetry::OperationContext,
+    entry: &crate::core::types::FsEntry,
+) {
+    if entry.kind == FsEntryKind::Directory {
+        ctx.observe_path(&entry.path);
+    } else {
+        ctx.observe_object(&entry.path, &entry.guid, &entry.node_id);
+    }
+}
+
+/// Resolve the subject inode, rather than an intermediate parent directory.
+pub(crate) fn target_path(
+    store: &dyn StoreApi,
+    ctx: &crate::telemetry::OperationContext,
+    inode: u64,
+) -> OpResult<String> {
+    let entry = store
+        .catalog_inode_in(ctx, inode)?
+        .ok_or(OpError::NotFound)?;
+    observe_entry(ctx, &entry);
+    Ok(entry.path)
 }
 
 /// Resolve an inode to its catalog path.

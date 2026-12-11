@@ -16,6 +16,10 @@ use tonic::{Request, Status};
 use uuid::{Uuid, Variant, Version};
 
 pub const CORRELATION_HEADER: &str = "x-punkfs-correlation-id";
+const ACTOR_NODE: &str = "x-punkfs-actor-node-bin";
+const ACTOR_UID: &str = "x-punkfs-actor-uid";
+const ACTOR_GID: &str = "x-punkfs-actor-gid";
+const MAX_NODE_BYTES: usize = 256;
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// Numerical values follow the OpenTelemetry severity ranges. Critical is
@@ -53,6 +57,49 @@ impl std::str::FromStr for Severity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationContext {
     id: Uuid,
+    actor: Option<Actor>,
+    // Local only. Shared by helper calls belonging to one enabled ingress operation.
+    subject: Option<Arc<Subject>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Subject {
+    path: OnceLock<String>,
+    destination: OnceLock<String>,
+    identity: OnceLock<(String, String)>,
+}
+
+/// Diagnostic credentials at FUSE ingress; peer-supplied values are not authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Actor {
+    node: Arc<str>,
+    uid: u32,
+    gid: u32,
+}
+
+impl Actor {
+    fn from_metadata(meta: &tonic::metadata::MetadataMap) -> Option<Self> {
+        let number = |key: &'static str| {
+            let mut values = meta.get_all(key).iter();
+            let n = values.next()?.to_str().ok()?.parse::<u32>().ok()?;
+            values.next().is_none().then_some(n)
+        };
+        let mut nodes = meta.get_all_bin(ACTOR_NODE).iter();
+        let raw = nodes.next()?;
+        if nodes.next().is_some() || raw.as_encoded_bytes().len() > MAX_NODE_BYTES.div_ceil(3) * 4 {
+            return None;
+        }
+        let bytes = raw.to_bytes().ok()?;
+        let node = std::str::from_utf8(&bytes).ok()?;
+        if node.is_empty() || node.len() > MAX_NODE_BYTES {
+            return None;
+        }
+        Some(Self {
+            node: node.into(),
+            uid: number(ACTOR_UID)?,
+            gid: number(ACTOR_GID)?,
+        })
+    }
 }
 
 impl Default for OperationContext {
@@ -63,7 +110,63 @@ impl Default for OperationContext {
 
 impl OperationContext {
     pub fn new() -> Self {
-        Self { id: Uuid::new_v4() }
+        Self {
+            id: Uuid::new_v4(),
+            actor: None,
+            subject: None,
+        }
+    }
+
+    pub fn for_actor(node: &str, uid: u32, gid: u32) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            subject: None,
+            actor: Some(Actor {
+                node: node.into(),
+                uid,
+                gid,
+            }),
+        }
+    }
+    pub(crate) fn capture_subject(mut self, enabled: bool) -> Self {
+        self.subject = enabled.then(Arc::default);
+        self
+    }
+
+    /// Called only with the requested object, never an intermediate directory
+    /// or a child visited during a listing. No metadata lookup for logging.
+    pub(crate) fn observe_path(&self, path: &str) {
+        if let Some(s) = &self.subject {
+            s.path.get_or_init(|| path.into());
+        }
+    }
+    pub(crate) fn observe_destination(&self, path: &str) {
+        if let Some(s) = &self.subject {
+            s.destination.get_or_init(|| path.into());
+        }
+    }
+    pub(crate) fn observe_object(&self, path: &str, guid: &str, owner: &str) {
+        self.observe_path(path);
+        if let Some(s) = &self.subject
+            && !owner.is_empty()
+            && !guid.is_empty()
+        {
+            s.identity.get_or_init(|| (guid.into(), owner.into()));
+        }
+    }
+    pub(crate) fn subject_fields(&self, event: &mut Event) {
+        if let Some(s) = &self.subject {
+            if let Some(p) = s.path.get() {
+                event.fields.insert("path".into(), p.as_str().into());
+            }
+            if let Some(p) = s.destination.get() {
+                event.fields.insert("new_path".into(), p.as_str().into());
+            }
+            if let Some((g, n)) = s.identity.get() {
+                event.fields.insert("guid".into(), g.as_str().into());
+                event.fields.insert("owner_node".into(), n.as_str().into());
+            }
+        }
     }
     pub fn id(&self) -> Uuid {
         self.id
@@ -81,7 +184,10 @@ impl OperationContext {
         let text = value
             .to_str()
             .map_err(|_| Status::invalid_argument("invalid correlation id"))?;
-        Self::from_id(text)
+        let mut ctx = Self::from_id(text)?;
+        // Ignore incomplete/malformed diagnostic credentials. Never fail I/O on their account.
+        ctx.actor = Actor::from_metadata(request.metadata());
+        Ok(ctx)
     }
 
     pub(crate) fn from_id(text: &str) -> Result<Self, Status> {
@@ -96,7 +202,11 @@ impl OperationContext {
         {
             return Err(Status::invalid_argument("invalid correlation id"));
         }
-        Ok(Self { id })
+        Ok(Self {
+            id,
+            actor: None,
+            subject: None,
+        })
     }
 
     pub fn response<T>(&self, value: T) -> tonic::Response<T> {
@@ -116,6 +226,17 @@ impl OperationContext {
             CORRELATION_HEADER,
             self.id.to_string().parse().expect("UUID is valid metadata"),
         );
+        if let Some(actor) = &self.actor
+            && actor.node.len() <= MAX_NODE_BYTES
+        {
+            let meta = request.metadata_mut();
+            meta.insert_bin(
+                ACTOR_NODE,
+                tonic::metadata::MetadataValue::from_bytes(actor.node.as_bytes()),
+            );
+            meta.insert(ACTOR_UID, actor.uid.into());
+            meta.insert(ACTOR_GID, actor.gid.into());
+        }
         request.extensions_mut().insert(self.clone());
         request
     }
@@ -170,6 +291,9 @@ impl Event {
         self
     }
 }
+
+mod completion;
+pub(crate) use completion::{Completion, CompletionFields};
 
 #[derive(Clone, Debug)]
 pub enum Destination {
@@ -230,8 +354,12 @@ pub struct LoggerStats {
     pub sink_failures: u64,
 }
 
+enum Record {
+    Diagnostic(Event),
+    Completed(completion::Completed),
+}
 enum Command {
-    Record(Vec<u8>, Option<String>),
+    Record(Record),
     Flush(mpsc::SyncSender<bool>),
     Shutdown(mpsc::SyncSender<bool>),
 }
@@ -256,6 +384,107 @@ impl Write for LimitedBuffer {
     }
 }
 
+fn serialize_event(event: &Event, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut buffer = LimitedBuffer {
+        bytes: Vec::new(),
+        limit: max_bytes,
+    };
+    serde_json::to_writer(&mut buffer, event)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    buffer.write_all(b"\n")?;
+    Ok(buffer.bytes)
+}
+
+// Bound both serialized output and the heap retained by queued Events. This is
+// intentionally conservative: accepted messages are serialized on the writer,
+// while queue memory remains bounded by queue_capacity * max_record_bytes.
+fn estimated_event_memory(event: &Event, limit: usize) -> usize {
+    fn add_string(total: &mut usize, value: &String) {
+        *total = total.saturating_add(value.capacity()).saturating_add(16);
+    }
+    let mut total = 192usize;
+    add_string(&mut total, &event.message);
+    add_string(&mut total, &event.component);
+    add_string(&mut total, &event.service);
+    if let Some(operation) = &event.operation {
+        add_string(&mut total, operation);
+    }
+    if let Some(id) = &event.correlation_id {
+        add_string(&mut total, id);
+    }
+    let mut pending = Vec::new();
+    for (key, value) in &event.fields {
+        add_string(&mut total, key);
+        total = total.saturating_add(128);
+        pending.push(value);
+        if total > limit {
+            return total;
+        }
+    }
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {
+                total = total.saturating_add(64);
+            }
+            serde_json::Value::Number(_) => total = total.saturating_add(64),
+            serde_json::Value::String(value) => add_string(&mut total, value),
+            serde_json::Value::Array(values) => {
+                total = total.saturating_add(
+                    values
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<serde_json::Value>() + 16),
+                );
+                if total <= limit {
+                    pending.extend(values);
+                }
+            }
+            serde_json::Value::Object(values) => {
+                total = total.saturating_add(values.len().saturating_mul(64));
+                if total <= limit {
+                    for (key, value) in values {
+                        total = total.saturating_add(key.capacity() + 16);
+                        pending.push(value);
+                    }
+                }
+            }
+        }
+        if total > limit {
+            return total;
+        }
+    }
+    total
+}
+
+fn write_pending_dropped(
+    sink: &mut Sink,
+    counters: &Counters,
+    service: &str,
+    max_bytes: usize,
+    reported: &mut u64,
+) -> bool {
+    let total = counters.dropped.load(Ordering::Relaxed);
+    let count = total.wrapping_sub(*reported);
+    if count == 0 {
+        return true;
+    }
+    let mut event = Event::new(
+        Severity::Warning,
+        "telemetry.dropped",
+        "telemetry records were dropped",
+    );
+    event.service = service.to_owned();
+    event.fields.insert("dropped_count".into(), count.into());
+    let result =
+        serialize_event(&event, max_bytes).and_then(|bytes| sink.write_record(&bytes, None));
+    if result.is_err() {
+        counters.sink_failures.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        *reported = total;
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct Logger {
     tx: mpsc::SyncSender<Command>,
@@ -273,8 +502,10 @@ impl Logger {
 
     /// Emit an operation event with its explicit ingress identity.
     pub fn emit_in(&self, context: &OperationContext, mut event: Event) {
-        event.correlation_id = Some(context.id.to_string());
-        self.emit(event);
+        if self.enabled(event.severity) {
+            event.correlation_id = Some(context.id.to_string());
+            self.emit(event);
+        }
     }
 
     /// Never waits for the writer. A full queue or oversized event is counted.
@@ -285,18 +516,12 @@ impl Logger {
         }
         event.severity_number = event.severity as u8;
         event.service = self.service.to_string();
-        let mut buffer = LimitedBuffer {
-            bytes: Vec::new(),
-            limit: self.max_record_bytes.saturating_sub(1),
-        };
-        if serde_json::to_writer(&mut buffer, &event).is_err() {
-            self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let mirror = event.console.then(|| event.message.clone());
-        let mut line = buffer.bytes;
-        line.push(b'\n');
-        if self.tx.try_send(Command::Record(line, mirror)).is_err() {
+        if estimated_event_memory(&event, self.max_record_bytes) > self.max_record_bytes
+            || self
+                .tx
+                .try_send(Command::Record(Record::Diagnostic(event)))
+                .is_err()
+        {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -386,54 +611,82 @@ pub fn start(config: Config) -> io::Result<(Logger, LoggerGuard)> {
         ));
     }
     let mut sink = Sink::open(&config)?;
-    let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
-    let counters = Arc::new(Counters::default());
-    let worker_counters = counters.clone();
-    std::thread::Builder::new()
-        .name("punkfs-telemetry".into())
-        .spawn(move || {
-            while let Ok(command) = rx.recv() {
-                match command {
-                    Command::Record(bytes, console) => {
-                        if sink.write_record(&bytes, console.as_deref()).is_err() {
-                            worker_counters
-                                .sink_failures
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Command::Flush(done) => {
-                        let ok = sink.flush().is_ok();
-                        if !ok {
-                            worker_counters
-                                .sink_failures
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        let _ = done.send(ok);
-                    }
-                    Command::Shutdown(done) => {
-                        let ok = sink.flush().is_ok();
-                        if !ok {
-                            worker_counters
-                                .sink_failures
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
-                        let _ = done.send(ok);
-                        break;
-                    }
-                }
-            }
-        })?;
     let max_record_bytes = match config.destination {
         Destination::File(_) => {
             MAX_EVENT_BYTES.min(config.max_file_bytes.min(usize::MAX as u64) as usize)
         }
         Destination::Stderr => MAX_EVENT_BYTES,
     };
+    let service = config.service.clone();
+    let (tx, rx) = mpsc::sync_channel(config.queue_capacity);
+    let counters = Arc::new(Counters::default());
+    let worker_counters = counters.clone();
+    std::thread::Builder::new()
+        .name("punkfs-telemetry".into())
+        .spawn(move || {
+            // Linux niceness applies to this writer thread, not FUSE or RPC workers.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::nice(5);
+            }
+            let mut reported = 0;
+            while let Ok(command) = rx.recv() {
+                if config.threshold <= Severity::Warning {
+                    write_pending_dropped(
+                        &mut sink,
+                        &worker_counters,
+                        &service,
+                        max_record_bytes,
+                        &mut reported,
+                    );
+                }
+                let stopping = matches!(command, Command::Shutdown(_));
+                match command {
+                    Command::Record(record) => {
+                        let event = match record {
+                            Record::Diagnostic(event) => event,
+                            Record::Completed(c) => c.into_event(&service),
+                        };
+                        match serialize_event(&event, max_record_bytes) {
+                            Ok(bytes) => {
+                                if sink
+                                    .write_record(
+                                        &bytes,
+                                        event.console.then_some(event.message.as_str()),
+                                    )
+                                    .is_err()
+                                {
+                                    worker_counters
+                                        .sink_failures
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    worker_counters.dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                worker_counters.dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Command::Flush(done) | Command::Shutdown(done) => {
+                        let flushed = sink.flush();
+                        if flushed.is_err() {
+                            worker_counters
+                                .sink_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let _ = done.send(flushed.is_ok());
+                        if stopping {
+                            break;
+                        }
+                    }
+                }
+            }
+        })?;
     let logger = Logger {
         tx,
         threshold: config.threshold,
         service: Arc::from(config.service),
-        max_record_bytes,
+        max_record_bytes: MAX_EVENT_BYTES,
         counters,
     };
     Ok((
@@ -463,7 +716,7 @@ impl Sink {
                 if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
-                let file = OpenOptions::new().create(true).append(true).open(path)?;
+                let file = open_log_file(path)?;
                 let size = file.metadata()?.len();
                 Ok(Self::File {
                     path: path.clone(),
@@ -491,7 +744,7 @@ impl Sink {
                     if *size > 0 && size.saturating_add(bytes.len() as u64) > *limit {
                         file.flush()?;
                         rotate(path, *retained)?;
-                        *file = OpenOptions::new().create(true).append(true).open(&*path)?;
+                        *file = open_log_file(path)?;
                         *size = 0;
                     }
                     file.write_all(bytes)?;
@@ -515,6 +768,17 @@ impl Sink {
         }
     }
 }
+fn open_log_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 fn rotated(path: &Path, n: usize) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(format!(".{n}"));
@@ -684,7 +948,14 @@ mod tests {
     #[test]
     fn full_queue_and_oversized_records_are_counted_without_blocking() {
         let (tx, _rx) = mpsc::sync_channel(1);
-        assert!(tx.try_send(Command::Record(vec![b'x'], None)).is_ok());
+        assert!(
+            tx.try_send(Command::Record(Record::Diagnostic(Event::new(
+                Severity::Info,
+                "test",
+                "queued"
+            ))))
+            .is_ok()
+        );
         let logger = Logger {
             tx,
             threshold: Severity::Info,
@@ -728,6 +999,63 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn dropped_records_are_reported_once_when_writing_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let cfg = Config {
+            threshold: Severity::Info,
+            destination: Destination::File(path.clone()),
+            queue_capacity: 4,
+            max_file_bytes: 10_000,
+            retained_files: 1,
+            service: "test".into(),
+        };
+        let (logger, mut guard) = start(cfg).unwrap();
+        for _ in 0..3 {
+            logger.emit(Event::new(
+                Severity::Info,
+                "test",
+                "x".repeat(MAX_EVENT_BYTES + 1),
+            ));
+        }
+        logger.emit(Event::new(Severity::Info, "test", "recovered"));
+        assert!(guard.shutdown(Duration::from_secs(2)));
+        let lines: Vec<serde_json::Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["component"], "telemetry.dropped");
+        assert_eq!(lines[0]["fields"]["dropped_count"], 3);
+        assert_eq!(lines[1]["message"], "recovered");
+        assert_eq!(logger.stats().dropped, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_log_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.jsonl");
+        let cfg = Config {
+            threshold: Severity::Info,
+            destination: Destination::File(path.clone()),
+            queue_capacity: 1,
+            max_file_bytes: 10_000,
+            retained_files: 1,
+            service: "test".into(),
+        };
+        let (_logger, mut guard) = start(cfg).unwrap();
+        assert!(guard.shutdown(Duration::from_secs(2)));
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn sink_failures_are_counted_without_failing_the_caller() {

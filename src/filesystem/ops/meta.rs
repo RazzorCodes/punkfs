@@ -92,7 +92,7 @@ fn setattr_decision(
     let result = if let Some(fh) = fh {
         fs.description(INodeNo(ino), fh)?.setattr(ctx, changes)
     } else {
-        let path = helpers::path_of(fs.store.as_ref(), ctx, ino)?;
+        let path = helpers::target_path(fs.store.as_ref(), ctx, ino)?;
         fs.store.setattr_in(ctx, &path, changes)
     };
     if let Some(logger) = crate::telemetry::global() {
@@ -132,6 +132,7 @@ pub(crate) fn unlink_decision(
 ) -> OpResult<()> {
     let parent_path = helpers::path_of(store, ctx, parent)?;
     let path = helpers::child_path(&parent_path, name)?;
+    ctx.observe_path(&path);
     Ok(store.unlink_in(ctx, &path)?)
 }
 
@@ -148,6 +149,7 @@ pub(crate) fn rmdir_decision(
     let parent_path = helpers::path_of(store, ctx, parent)?;
     let path = helpers::child_path(&parent_path, name)?;
 
+    ctx.observe_path(&path);
     if store.catalog_path_in(ctx, &path)?.is_some() && !store.list_in(ctx, &path)?.is_empty() {
         return Err(OpError::NotEmpty);
     }
@@ -182,6 +184,8 @@ pub(crate) fn rename_decision(
     let new_parent = helpers::path_of(store, ctx, newparent)?;
     let old_path = helpers::child_path(&old_parent, name)?;
     let new_path = helpers::child_path(&new_parent, newname)?;
+    ctx.observe_path(&old_path);
+    ctx.observe_destination(&new_path);
 
     // A file keeps the node that holds its bytes; moving it elsewhere would
     // mean copying, which is not a rename. Directories are exempt: their
@@ -190,6 +194,7 @@ pub(crate) fn rename_decision(
         .catalog_path_in(ctx, &old_path)?
         .ok_or(OpError::NotFound)?;
 
+    helpers::observe_entry(ctx, &source);
     if source.kind != FsEntryKind::Directory || flags.contains(RenameFlags::RENAME_EXCHANGE) {
         if flags.contains(RenameFlags::RENAME_EXCHANGE) {
             store.ensure_listed_in(ctx, &new_parent)?;
@@ -262,22 +267,43 @@ pub(crate) fn setattr(
         flags,
     );
     match result.and_then(|attr| fs.mount_attr(attr)) {
-        Ok(attr) => reply.attr(&crate::TIMEOUT, &attr),
-        Err(e) => reply.error(e.errno()),
+        Ok(attr) => {
+            fs.complete("setattr", None, None);
+            reply.attr(&crate::TIMEOUT, &attr)
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("setattr", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
 pub(crate) fn unlink(fs: &Fs, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
     match unlink_decision(fs.store.as_ref(), &fs.context, parent.0, name) {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(e.errno()),
+        Ok(()) => {
+            fs.complete("unlink", None, None);
+            reply.ok()
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("unlink", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
 pub(crate) fn rmdir(fs: &Fs, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
     match rmdir_decision(fs.store.as_ref(), &fs.context, parent.0, name) {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(e.errno()),
+        Ok(()) => {
+            fs.complete("rmdir", None, None);
+            reply.ok()
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("rmdir", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -300,24 +326,38 @@ pub(crate) fn rename(
         newname,
         flags,
     ) {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(e.errno()),
+        Ok(()) => {
+            fs.complete("rename", None, None);
+            reply.ok()
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("rename", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
 pub(crate) fn statfs(fs: &Fs, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
     match statfs_decision(fs.store.as_ref(), &fs.context) {
-        Ok(s) => reply.statfs(
-            s.blocks,
-            s.bfree,
-            s.bavail,
-            s.files,
-            s.ffree,
-            s.block_size,
-            s.name_length,
-            s.fragment_size,
-        ),
-        Err(e) => reply.error(e.errno()),
+        Ok(s) => {
+            fs.complete("statfs", None, None);
+            reply.statfs(
+                s.blocks,
+                s.bfree,
+                s.bavail,
+                s.files,
+                s.ffree,
+                s.block_size,
+                s.name_length,
+                s.fragment_size,
+            )
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("statfs", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 

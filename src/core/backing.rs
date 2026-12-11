@@ -37,10 +37,19 @@ impl std::ops::Deref for SafePath {
 pub(crate) struct OpenFile {
     file: File,
     write_lock: Mutex<()>,
+    opened_path: String,
     guid: String,
 }
 
 impl OpenFile {
+    /// Immutable audit identity, never re-resolved by pathname after open.
+    pub(crate) fn opened_path(&self) -> &str {
+        &self.opened_path
+    }
+    pub(crate) fn guid(&self) -> &str {
+        &self.guid
+    }
+
     pub(crate) fn read(&self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
         let mut data = vec![0; size as usize];
         let count = self.file.read_at(&mut data, offset)?;
@@ -316,6 +325,7 @@ impl Backing {
         Ok(OpenFile {
             file,
             write_lock: Mutex::new(()),
+            opened_path: logical.into(),
             guid,
         })
     }
@@ -347,6 +357,7 @@ impl Backing {
         Ok(OpenFile {
             file: unsafe { File::from_raw_fd(fd) },
             write_lock: Mutex::new(()),
+            opened_path: logical.into(),
             guid: actual,
         })
     }

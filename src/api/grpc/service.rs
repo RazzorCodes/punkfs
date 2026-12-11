@@ -104,6 +104,13 @@ impl PunkFsService {
         InterceptedService::new(PunkFsServer::from_arc(self), move |request: Request<()>| {
             if let Err(status) = super::check_target(&request, service.backing.node_id()) {
                 let ctx = crate::telemetry::OperationContext::from_request(&request)?;
+                completion::rejected(
+                    crate::telemetry::Completion::start(),
+                    &ctx,
+                    service.backing.node_id(),
+                    "route",
+                    &status,
+                );
                 service.log_io::<()>(&ctx, "route", &Err(status.clone()));
                 return Err(status);
             }
@@ -139,6 +146,11 @@ impl PunkFsService {
                 .get(token)
                 .cloned()
                 .ok_or_else(|| errno_status(io::Error::from_raw_os_error(libc::ESTALE)))?;
+            ctx.observe_object(
+                file.file.opened_path(),
+                file.file.guid(),
+                self.backing.node_id(),
+            );
             tokio::task::spawn_blocking(move || f(&file.file))
                 .await
                 .map_err(|err| Status::internal(err.to_string()))?
@@ -300,13 +312,15 @@ fn open_for_write(path: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open(path)
 }
 
-#[tonic::async_trait]
-impl PunkFs for PunkFsService {
-    async fn list_directory(
+#[path = "completion.rs"]
+mod completion;
+
+impl PunkFsService {
+    async fn serve_list_directory(
         &self,
         request: Request<ListDirectoryRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<ListDirectoryResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let logical = request.get_ref().path.clone();
         let dir = self.backing.existing(&logical).map_err(io_status)?;
 
@@ -335,11 +349,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(ListDirectoryResponse { entries }))
     }
 
-    async fn get_attr(
+    async fn serve_get_attr(
         &self,
         request: Request<GetAttrRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<GetAttrResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         if !req.handle.is_empty() {
             let attr = self
@@ -357,11 +371,11 @@ impl PunkFs for PunkFsService {
         }))
     }
 
-    async fn read_link(
+    async fn serve_read_link(
         &self,
         request: Request<ReadLinkRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<ReadLinkResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let logical = request.into_inner().path;
         let backing = self.backing.clone();
         let result = tokio::task::spawn_blocking(move || backing.readlink(&logical))
@@ -380,11 +394,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(ReadLinkResponse { target: result? }))
     }
 
-    async fn open_file(
+    async fn serve_open_file(
         &self,
         request: Request<OpenFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<OpenFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = async {
             let slot = self
@@ -400,6 +414,11 @@ impl PunkFs for PunkFsService {
             .await
             .map_err(|err| Status::internal(err.to_string()))?
             .map_err(errno_status)?;
+            context.observe_object(
+                opened.file.opened_path(),
+                opened.file.guid(),
+                self.backing.node_id(),
+            );
             let token = uuid::Uuid::new_v4().to_string();
             self.handles
                 .lock()
@@ -412,29 +431,28 @@ impl PunkFs for PunkFsService {
         Ok(context.response(OpenFileResponse { handle: result? }))
     }
 
-    async fn release_file(
+    async fn serve_release_file(
         &self,
         request: Request<ReleaseFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<ReleaseFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
-        let result = self
-            .handles
-            .lock()
-            .unwrap()
-            .remove(&req.handle)
-            .map(drop)
+        let opened = self.handles.lock().unwrap().remove(&req.handle);
+        let result = opened
+            .map(|f| {
+                context.observe_object(f.file.opened_path(), f.file.guid(), self.backing.node_id())
+            })
             .ok_or_else(|| errno_status(io::Error::from_raw_os_error(libc::ESTALE)));
         self.log_io(&context, "release", &result);
         result?;
         Ok(context.response(ReleaseFileResponse {}))
     }
 
-    async fn read_file(
+    async fn serve_read_file(
         &self,
         request: Request<ReadFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<ReadFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         if !req.handle.is_empty() {
             let data = self
@@ -457,11 +475,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(ReadFileResponse { data: data? }))
     }
 
-    async fn write_file(
+    async fn serve_write_file(
         &self,
         request: Request<WriteFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<WriteFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         if !req.handle.is_empty() {
             let written = self
@@ -484,11 +502,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(WriteFileResponse { written: written? }))
     }
 
-    async fn fsync_file(
+    async fn serve_fsync_file(
         &self,
         request: Request<FsyncFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<FsyncFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         if !req.handle.is_empty() {
             self.with_handle(&context, "fsync", &req.path, &req.handle, move |file| {
@@ -511,11 +529,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(FsyncFileResponse {}))
     }
 
-    async fn set_attr(
+    async fn serve_set_attr(
         &self,
         request: Request<SetAttrRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<SetAttrResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         if !req.handle.is_empty() {
             let changes = SetattrChanges {
@@ -594,11 +612,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(result?))
     }
 
-    async fn get_xattr(
+    async fn serve_get_xattr(
         &self,
         request: Request<crate::punk_fs::XattrRequest>,
+        ctx: crate::telemetry::OperationContext,
     ) -> Result<Response<crate::punk_fs::XattrResponse>, Status> {
-        let ctx = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = self
             .backing
@@ -608,11 +626,11 @@ impl PunkFs for PunkFsService {
         self.log_io(&ctx, "getxattr", &result);
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: result? }))
     }
-    async fn list_xattr(
+    async fn serve_list_xattr(
         &self,
         request: Request<crate::punk_fs::XattrRequest>,
+        ctx: crate::telemetry::OperationContext,
     ) -> Result<Response<crate::punk_fs::XattrResponse>, Status> {
-        let ctx = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = self
             .backing
@@ -622,11 +640,11 @@ impl PunkFs for PunkFsService {
         self.log_io(&ctx, "listxattr", &result);
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: result? }))
     }
-    async fn set_xattr(
+    async fn serve_set_xattr(
         &self,
         request: Request<crate::punk_fs::XattrRequest>,
+        ctx: crate::telemetry::OperationContext,
     ) -> Result<Response<crate::punk_fs::XattrResponse>, Status> {
-        let ctx = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = self
             .backing
@@ -639,11 +657,11 @@ impl PunkFs for PunkFsService {
         result?;
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: vec![] }))
     }
-    async fn remove_xattr(
+    async fn serve_remove_xattr(
         &self,
         request: Request<crate::punk_fs::XattrRequest>,
+        ctx: crate::telemetry::OperationContext,
     ) -> Result<Response<crate::punk_fs::XattrResponse>, Status> {
-        let ctx = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = self
             .backing
@@ -655,11 +673,11 @@ impl PunkFs for PunkFsService {
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: vec![] }))
     }
 
-    async fn stat_fs(
+    async fn serve_stat_fs(
         &self,
-        request: Request<StatFsRequest>,
+        _request: Request<StatFsRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<StatFsResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let root = self.resolve("/")?;
         let blocking_context = context.clone();
         let stats = tokio::task::spawn_blocking(move || -> io::Result<PbStatFs> {
@@ -683,11 +701,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(stats))
     }
 
-    async fn remove_file(
+    async fn serve_remove_file(
         &self,
         request: Request<RemoveFileRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<RemoveFileResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let real = self
             .backing
             .entry_path(&request.get_ref().path)
@@ -703,11 +721,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(RemoveFileResponse {}))
     }
 
-    async fn remove_dir(
+    async fn serve_remove_dir(
         &self,
         request: Request<RemoveDirRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<RemoveDirResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let real = self.resolve(&request.get_ref().path)?;
         // std/tokio refuse a non-empty directory, which is the behaviour
         // `rmdir` needs; the message is what the client turns into ENOTEMPTY.
@@ -722,11 +740,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(RemoveDirResponse {}))
     }
 
-    async fn rename(
+    async fn serve_rename(
         &self,
         request: Request<RenameRequest>,
+        context: crate::telemetry::OperationContext,
     ) -> Result<Response<RenameResponse>, Status> {
-        let context = crate::telemetry::OperationContext::from_request(&request)?;
         let req = request.into_inner();
         let result = (|| {
             if let Some(store) = &self.catalog {
@@ -782,11 +800,11 @@ impl PunkFs for PunkFsService {
         Ok(context.response(result?))
     }
 
-    async fn shutdown(
+    async fn serve_shutdown(
         &self,
-        request: Request<crate::punk_fs::ShutdownRequest>,
+        _request: Request<crate::punk_fs::ShutdownRequest>,
+        _context: crate::telemetry::OperationContext,
     ) -> Result<Response<crate::punk_fs::ShutdownResponse>, Status> {
-        let _context = crate::telemetry::OperationContext::from_request(&request)?;
         if !self.allow_shutdown {
             return Err(Status::unimplemented(
                 "shutdown is unavailable in node mode",

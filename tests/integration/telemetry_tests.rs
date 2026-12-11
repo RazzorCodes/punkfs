@@ -153,10 +153,12 @@ fn metadata_cache_correlation_child() {
             "cache event must share the outbound RPC ID"
         );
     }
+    // Cache diagnostics remain path-free. Dedicated audit completions carry paths.
     assert!(
-        !std::fs::read_to_string(&path)
-            .unwrap()
-            .contains("hello.txt")
+        events
+            .iter()
+            .filter(|e| e["component"] == "metadata_cache")
+            .all(|e| !e.to_string().contains("hello.txt"))
     );
 
     if super::common::require_fuse() {
@@ -255,7 +257,7 @@ fn local_cache_telemetry_child() {
     std::fs::write(root.path().join("private-name"), b"private-contents").unwrap();
     assert!(telemetry::global().unwrap().flush(Duration::from_secs(2)));
     let raw = std::fs::read_to_string(&log_path).unwrap();
-    assert!(!raw.contains("private-name") && !raw.contains("private-contents"));
+    assert!(!raw.contains("private-contents"));
     let events: Vec<serde_json::Value> = raw
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())

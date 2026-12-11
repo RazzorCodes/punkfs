@@ -28,7 +28,7 @@ pub(crate) fn readlink_decision(
     ctx: &crate::telemetry::OperationContext,
     ino: u64,
 ) -> OpResult<Vec<u8>> {
-    let path = helpers::path_of(store, ctx, ino)?;
+    let path = helpers::target_path(store, ctx, ino)?;
     if store.has_conflict(&path) {
         return Err(OpError::Local(libc::EIO));
     }
@@ -79,16 +79,23 @@ pub(crate) fn link_decision(
     newparent: u64,
     newname: &OsStr,
 ) -> OpResult<(u64, fuser::FileAttr)> {
-    let _ = helpers::path_of(store, ctx, ino)?;
+    let _ = helpers::target_path(store, ctx, ino)?;
     let parent_path = helpers::path_of(store, ctx, newparent)?;
-    let _ = helpers::child_path(&parent_path, newname)?;
+    ctx.observe_destination(&helpers::child_path(&parent_path, newname)?);
     Err(OpError::NotPermitted)
 }
 
 pub(crate) fn readlink(fs: &Fs, _req: &Request, ino: INodeNo, reply: ReplyData) {
     match readlink_decision(fs.store.as_ref(), &fs.context, ino.0) {
-        Ok(target) => reply.data(&target),
-        Err(e) => reply.error(e.errno()),
+        Ok(target) => {
+            fs.complete("readlink", None, Some(target.len()));
+            reply.data(&target)
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("readlink", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -113,8 +120,15 @@ pub(crate) fn mknod(
     .and_then(|inode| {
         helpers::attr_or_not_found(fs.store.as_ref(), &fs.context, inode, req.uid(), req.gid())
     }) {
-        Ok(attr) => reply.entry(&crate::TIMEOUT, &attr, fuser::Generation(0)),
-        Err(e) => reply.error(e.errno()),
+        Ok(attr) => {
+            fs.complete("mknod", None, None);
+            reply.entry(&crate::TIMEOUT, &attr, fuser::Generation(0))
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("mknod", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -133,9 +147,14 @@ pub(crate) fn symlink(
     ) {
         Ok(attr) => {
             fs.log_route("symlink", attr.ino.0);
+            fs.complete("symlink", None, None);
             reply.entry(&crate::TIMEOUT, &attr, fuser::Generation(0));
         }
-        Err(e) => reply.error(e.errno()),
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("symlink", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -148,8 +167,15 @@ pub(crate) fn link(
     reply: ReplyEntry,
 ) {
     match link_decision(fs.store.as_ref(), &fs.context, ino.0, newparent.0, newname) {
-        Ok((_, attr)) => reply.entry(&crate::TIMEOUT, &attr, fuser::Generation(0)),
-        Err(e) => reply.error(e.errno()),
+        Ok((_, attr)) => {
+            fs.complete("link", None, None);
+            reply.entry(&crate::TIMEOUT, &attr, fuser::Generation(0))
+        }
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("link", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 

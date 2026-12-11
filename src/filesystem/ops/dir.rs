@@ -47,7 +47,7 @@ pub(crate) fn readdir_decision(
     ino: u64,
     offset: u64,
 ) -> OpResult<Vec<DirItem>> {
-    let dir_path = helpers::path_of(store, ctx, ino)?;
+    let dir_path = helpers::target_path(store, ctx, ino)?;
 
     let mut entries = vec![
         DirItem {
@@ -82,6 +82,7 @@ pub(crate) fn readdir_decision(
 /// replying ENOSYS here would make `ls` fail outright.
 pub(crate) fn opendir(fs: &Fs, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
     fs.log_route("opendir", ino.0);
+    fs.complete("opendir", None, None);
     reply.opened(FileHandle(0), FopenFlags::empty());
 }
 
@@ -100,7 +101,9 @@ pub(crate) fn readdir(
     let entries = match readdir_decision(fs.store.as_ref(), &fs.context, ino.0, offset) {
         Ok(entries) => entries,
         Err(e) => {
-            reply.error(e.errno());
+            let errno = e.errno();
+            fs.complete("readdir", Some(errno), None);
+            reply.error(errno);
             return;
         }
     };
@@ -115,6 +118,7 @@ pub(crate) fn readdir(
             break;
         }
     }
+    fs.complete("readdir", None, None);
     reply.ok();
 }
 

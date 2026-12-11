@@ -12,9 +12,10 @@
 //! under test.
 
 mod heartbeat;
-mod shared_mount;
 #[path = "jackrabbit.rs"]
 mod jackrabbit_wire;
+mod operation_events;
+mod shared_mount;
 
 #[path = "../posix_contract/mod.rs"]
 mod posix_contract;

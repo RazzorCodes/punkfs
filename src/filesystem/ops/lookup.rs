@@ -50,6 +50,7 @@ pub(crate) fn lookup_decision(
 ) -> OpResult<(u64, FileAttr)> {
     let parent_path = helpers::path_of(store, ctx, parent)?;
     let full_path = helpers::child_path(&parent_path, name)?;
+    ctx.observe_path(&full_path);
 
     // `.`/`..` are resolved arithmetically; only real children need a
     // server round trip.
@@ -63,6 +64,7 @@ pub(crate) fn lookup_decision(
     let entry = store
         .catalog_path_in(ctx, &full_path)?
         .ok_or(OpError::NotFound)?;
+    helpers::observe_entry(ctx, &entry);
     // A publication can populate the name before its first write reaches
     // the owner. Return the owner's current size for a remote regular file:
     // the kernel uses size for its local file position, even though the
@@ -94,6 +96,7 @@ pub(crate) fn getattr_decision(
     ino: u64,
 ) -> OpResult<FileAttr> {
     let entry = store.catalog_inode_in(ctx, ino)?.ok_or(OpError::NotFound)?;
+    helpers::observe_entry(ctx, &entry);
     if store.has_conflict(&entry.path) {
         return Err(OpError::Local(libc::EIO));
     }
@@ -115,9 +118,14 @@ pub(crate) fn lookup(fs: &Fs, req: &Request, parent: INodeNo, name: &OsStr, repl
         // Zero TTL so the kernel re-asks us instead of caching.
         Ok((inode, attr)) => {
             fs.log_route("lookup", inode);
+            fs.complete("lookup", None, None);
             reply.entry(&TIMEOUT, &attr, Generation(0));
         }
-        Err(e) => reply.error(e.errno()),
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("lookup", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -142,9 +150,14 @@ pub(crate) fn getattr(
     match result.and_then(|attr| fs.mount_attr(attr)) {
         Ok(attr) => {
             fs.log_route("getattr", ino.0);
+            fs.complete("getattr", None, None);
             reply.attr(&TIMEOUT, &attr);
         }
-        Err(e) => reply.error(e.errno()),
+        Err(e) => {
+            let errno = e.errno();
+            fs.complete("getattr", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 

@@ -516,7 +516,15 @@ fn nodes_serve_only_their_own_backing_and_mount_bidirectionally() {
                 && event["correlation_id"] == read_context.id().to_string()
                 && event["fields"]["node_id"] == "a")
     );
-    assert!(!logs.contains("/b.txt"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["component"] == "operation.completed"
+                && e["correlation_id"] == read_context.id().to_string()
+                && e["fields"]["stage"] == "rpc_server"
+                && e["fields"]["path"] == "/b.txt"
+                && e["fields"]["result"] == "error")
+    );
     assert!(!logs.contains("owned by a"));
     assert_eq!(fs::read(a.path().join("new.txt")).unwrap(), b"owned by a");
     assert!(!a.path().join("b.txt").exists());
@@ -624,12 +632,21 @@ fn publication_failure_is_correlated_and_info_threshold_filters_debug() {
     assert!(failed["correlation_id"].as_str().is_some());
     assert!(a.stop().success());
     let log = fs::read_to_string(a.logs.path().join("node.jsonl")).unwrap();
-    assert!(!log.contains("private-name"));
+    assert!(!failed.to_string().contains("private-name"));
     assert!(!log.contains("private content"));
     let events: Vec<serde_json::Value> = log
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["component"] == "operation.completed"
+                && e["operation"] == "create"
+                && e["correlation_id"] == failed["correlation_id"]
+                && e["fields"]["path"] == "/private-name"
+                && e["fields"]["errno"] == libc::ETIMEDOUT)
+    );
     assert!(
         !events
             .iter()

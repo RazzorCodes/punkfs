@@ -153,6 +153,29 @@ fn functional_grpc_ingress_validates_and_preserves_correlation() {
     });
 }
 
+/// Credentials are diagnostic: preserve Unicode node IDs and legitimate UID 0,
+/// but never turn a partial or ambiguous report into a user or an RPC failure.
+#[test]
+fn actor_metadata_round_trips_as_a_tuple_or_is_absent() {
+    let actor = OperationContext::for_actor("台所", 0, 440);
+    let req = actor.request(());
+    assert_eq!(OperationContext::from_request(&req).unwrap(), actor);
+    let mut bad = actor.request(());
+    bad.metadata_mut()
+        .append("x-punkfs-actor-uid", 1234u32.into());
+    let ctx = OperationContext::from_request(&bad).unwrap();
+    assert_eq!(ctx.id(), actor.id());
+    assert!(
+        ctx.request(())
+            .metadata()
+            .get_bin("x-punkfs-actor-node-bin")
+            .is_none()
+    );
+    let mut partial = actor.request(());
+    partial.metadata_mut().remove("x-punkfs-actor-gid");
+    assert_eq!(OperationContext::from_request(&partial).unwrap(), ctx);
+}
+
 /// One store call (reachability probe + read) reuses the operation's id.
 #[test]
 fn functional_store_reuses_context_for_probe_and_read() {

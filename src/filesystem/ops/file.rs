@@ -19,8 +19,15 @@ pub(crate) fn open_reply_flags(flags: i32) -> FopenFlags {
 
 pub(crate) fn open(fs: &Fs, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
     match fs.open_description(ino, flags.0) {
-        Ok(fh) => reply.opened(fh, open_reply_flags(flags.0)),
-        Err(err) => reply.error(err.errno()),
+        Ok(fh) => {
+            fs.complete("open", None, None);
+            reply.opened(fh, open_reply_flags(flags.0))
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("open", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -39,8 +46,15 @@ pub(crate) fn read(
         .description(ino, fh)
         .and_then(|file| Ok(file.read(&fs.context, offset, size)?))
     {
-        Ok(data) => reply.data(&data),
-        Err(err) => reply.error(err.errno()),
+        Ok(data) => {
+            fs.complete("read", None, Some(data.len()));
+            reply.data(&data)
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("read", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -67,8 +81,15 @@ pub(crate) fn write(
         .description(ino, fh)
         .and_then(|file| Ok(file.write(&fs.context, offset, data, flags)?))
     {
-        Ok(count) => reply.written(count),
-        Err(err) => reply.error(err.errno()),
+        Ok(count) => {
+            fs.complete("write", None, Some(count as usize));
+            reply.written(count)
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("write", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -83,8 +104,15 @@ pub(crate) fn flush(
     // Flush can run more than once for one open description (e.g. dup/close).
     // Writes are synchronous, and only release drops the owner descriptor.
     match fs.description(ino, fh) {
-        Ok(_) => reply.ok(),
-        Err(err) => reply.error(err.errno()),
+        Ok(_) => {
+            fs.complete("flush", None, None);
+            reply.ok()
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("flush", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -99,8 +127,15 @@ pub(crate) fn release(
     reply: ReplyEmpty,
 ) {
     match fs.release_description(ino, fh) {
-        Ok(()) => reply.ok(),
-        Err(err) => reply.error(err.errno()),
+        Ok(()) => {
+            fs.complete("release", None, None);
+            reply.ok()
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("release", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }
 
@@ -116,7 +151,14 @@ pub(crate) fn fsync(
         .description(ino, fh)
         .and_then(|file| Ok(file.fsync(&fs.context, datasync)?))
     {
-        Ok(()) => reply.ok(),
-        Err(err) => reply.error(err.errno()),
+        Ok(()) => {
+            fs.complete("fsync", None, None);
+            reply.ok()
+        }
+        Err(err) => {
+            let errno = err.errno();
+            fs.complete("fsync", Some(errno), None);
+            reply.error(errno)
+        }
     }
 }

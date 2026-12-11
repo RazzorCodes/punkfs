@@ -3,12 +3,12 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use super::{Local, NodeConn, SetattrChanges, StoreError, attr_from_proto};
+use super::{Local, NodeConn, RpcEvent, SetattrChanges, StoreError, attr_from_proto, rpc};
 use crate::core::backing::OpenFile;
 use crate::core::types::FileAttrData;
 use crate::grpc::HANDLE_PATH;
 use crate::punk_fs::{self as pb};
-use crate::telemetry::OperationContext;
+use crate::telemetry::{Completion, OperationContext};
 use tokio::runtime::Runtime;
 
 pub struct FileDescription {
@@ -25,12 +25,18 @@ struct Remote {
     mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
     rt: Arc<Runtime>,
     handle: String,
+    caller_node: String,
+    path: String,
+    guid: String,
 }
 
 impl Remote {
     fn call<T>(
         &self,
+        ctx: &OperationContext,
+        op: &'static str,
         future: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+        bytes: impl FnOnce(&T) -> Option<u64>,
     ) -> Result<T, StoreError> {
         if self
             .mesh
@@ -39,13 +45,33 @@ impl Remote {
         {
             return Err(StoreError::Inaccessible(self.conn.node_id.clone()));
         }
-        let response = self.rt.block_on(future).map_err(StoreError::from)?;
+        let response = self.rt.block_on(rpc(
+            future,
+            Completion::start(),
+            RpcEvent {
+                ctx,
+                op,
+                node: &self.caller_node,
+                peer: &self.conn.node_id,
+                path: Some(&self.path),
+                guid: Some(&self.guid),
+            },
+            bytes,
+        ))?;
         self.conn.touch();
         Ok(response.into_inner())
     }
 }
 
 impl FileDescription {
+    /// Owner and immutable identity captured when the file was opened.
+    pub(crate) fn opened_identity(&self) -> (&str, &str, &str) {
+        match &self.target {
+            Target::Local(local, file) => (local.node_id(), file.opened_path(), file.guid()),
+            Target::Remote(remote) => (&remote.conn.node_id, &remote.path, &remote.guid),
+        }
+    }
+
     pub(super) fn local(local: Arc<Local>, file: OpenFile) -> Self {
         Self {
             target: Target::Local(local, file),
@@ -57,6 +83,9 @@ impl FileDescription {
         rt: Arc<Runtime>,
         mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
         handle: String,
+        caller_node: String,
+        path: String,
+        guid: String,
     ) -> Result<Self, StoreError> {
         if handle.is_empty() {
             return Err(StoreError::Io("owner returned an empty file handle".into()));
@@ -67,6 +96,9 @@ impl FileDescription {
                 rt,
                 mesh,
                 handle,
+                caller_node,
+                path,
+                guid,
             }),
         })
     }
@@ -81,6 +113,8 @@ impl FileDescription {
             Target::Local(local, file) => local.file_io(ctx, "read", file.read(offset, length)),
             Target::Remote(r) => Ok(r
                 .call(
+                    ctx,
+                    "read_file",
                     r.conn
                         .client
                         .clone()
@@ -90,6 +124,7 @@ impl FileDescription {
                             handle: r.handle.clone(),
                             path: HANDLE_PATH.into(),
                         })),
+                    |response| Some(response.data.len() as u64),
                 )?
                 .data),
         }
@@ -108,6 +143,8 @@ impl FileDescription {
             }
             Target::Remote(r) => Ok(r
                 .call(
+                    ctx,
+                    "write_file",
                     r.conn
                         .client
                         .clone()
@@ -118,6 +155,7 @@ impl FileDescription {
                             handle: r.handle.clone(),
                             path: HANDLE_PATH.into(),
                         })),
+                    |response| Some(response.written as u64),
                 )?
                 .written),
         }
@@ -128,6 +166,8 @@ impl FileDescription {
             Target::Local(local, file) => local.file_io(ctx, "fsync", file.fsync(datasync)),
             Target::Remote(r) => r
                 .call(
+                    ctx,
+                    "fsync_file",
                     r.conn
                         .client
                         .clone()
@@ -136,6 +176,7 @@ impl FileDescription {
                             handle: r.handle.clone(),
                             path: HANDLE_PATH.into(),
                         })),
+                    |_| None,
                 )
                 .map(|_| ()),
         }
@@ -146,6 +187,8 @@ impl FileDescription {
             Target::Local(local, file) => local.file_io(ctx, "fgetattr", file.attr()),
             Target::Remote(r) => decode_attr(
                 r.call(
+                    ctx,
+                    "get_attr",
                     r.conn
                         .client
                         .clone()
@@ -153,6 +196,7 @@ impl FileDescription {
                             handle: r.handle.clone(),
                             path: HANDLE_PATH.into(),
                         })),
+                    |_| None,
                 )?
                 .attr,
             ),
@@ -168,6 +212,8 @@ impl FileDescription {
             Target::Local(local, file) => local.file_io(ctx, "fsetattr", file.setattr(c)),
             Target::Remote(r) => decode_attr(
                 r.call(
+                    ctx,
+                    "set_attr",
                     r.conn
                         .client
                         .clone()
@@ -183,6 +229,7 @@ impl FileDescription {
                             modified_nanos: c.modified_nanos,
                             path: HANDLE_PATH.into(),
                         })),
+                    |_| None,
                 )?
                 .attr,
             ),
@@ -194,12 +241,15 @@ impl FileDescription {
             Target::Local(local, _) => local.file_io(ctx, "release", Ok(())),
             Target::Remote(r) => r
                 .call(
+                    ctx,
+                    "release_file",
                     r.conn
                         .client
                         .clone()
                         .release_file(ctx.request(pb::ReleaseFileRequest {
                             handle: r.handle.clone(),
                         })),
+                    |_| None,
                 )
                 .map(|_| ()),
         }

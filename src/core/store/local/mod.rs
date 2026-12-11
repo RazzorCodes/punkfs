@@ -31,6 +31,10 @@ pub(crate) struct Local {
 use error::from_io as error;
 
 impl Local {
+    pub(super) fn node_id(&self) -> &str {
+        self.backing.node_id()
+    }
+
     pub(crate) fn from_backing(backing: Arc<Backing>) -> Arc<Self> {
         Arc::new(Self {
             backing,
