@@ -26,7 +26,9 @@ use crate::punk_fs::{
     SetAttrRequest, StatFsRequest, WriteFileRequest,
 };
 use crate::telemetry::OperationContext;
+mod description;
 mod local;
+pub use description::FileDescription;
 use local::Local;
 
 #[cfg(test)]
@@ -222,6 +224,23 @@ pub trait StoreApi: Send + Sync {
     fn readlink_in(&self, _ctx: &OperationContext, _path: &str) -> Result<Vec<u8>, StoreError> {
         Err(StoreError::Unsupported("readlink".into()))
     }
+    fn create_file_in(
+        &self,
+        _ctx: &OperationContext,
+        _path: &str,
+        _mode: u32,
+        _flags: i32,
+    ) -> Result<(u64, FileDescription), StoreError> {
+        Err(StoreError::Local(libc::ENOSYS))
+    }
+    fn open_file_in(
+        &self,
+        _ctx: &OperationContext,
+        _inode: u64,
+        _flags: i32,
+    ) -> Result<FileDescription, StoreError> {
+        Err(StoreError::Local(libc::ENOSYS))
+    }
     fn read_in(
         &self,
         ctx: &OperationContext,
@@ -266,7 +285,7 @@ pub struct Store {
     // Fence in-flight listings against catalog changes applied since they started.
     peer_generation: Mutex<HashMap<String, u64>>,
     listed: Mutex<HashSet<String>>, // directories already fetched from the server
-    rt: Runtime,
+    rt: Arc<Runtime>,
     /// One connection per backing node, in stable merge order.
     nodes: std::sync::RwLock<Vec<Arc<NodeConn>>>,
     peer_db: Option<Arc<crate::db::persistent::PersistentDb>>,
@@ -473,7 +492,7 @@ impl Store {
             metadata_cache: Mutex::new(metadata_cache),
             peer_generation: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashSet::new()),
-            rt,
+            rt: Arc::new(rt),
             nodes: std::sync::RwLock::new(conns),
             peer_db,
             node: local,
@@ -899,6 +918,7 @@ impl Store {
             .rt
             .block_on(client.get_attr(ctx.request(GetAttrRequest {
                 path: path.to_owned(),
+                ..Default::default()
             })))
             .map_err(StoreError::from)?;
         self.conn_for(&node_id)?.touch();
@@ -1243,8 +1263,12 @@ impl StoreApi for Store {
         };
         self.ensure_listed_in(ctx, &parent_of(path))?;
         match entry {
-            CreateEntry::File { mode } => local.create(self, ctx, path, mode, false),
-            CreateEntry::Directory { mode } => local.create(self, ctx, path, mode, true),
+            CreateEntry::File { mode } => local
+                .create(self, ctx, path, mode, Some(libc::O_WRONLY))
+                .map(|(inode, _)| inode),
+            CreateEntry::Directory { mode } => local
+                .create(self, ctx, path, mode, None)
+                .map(|(inode, _)| inode),
             CreateEntry::Special { mode, rdev } => {
                 local.create_special(self, ctx, path, mode, rdev)
             }
@@ -1276,6 +1300,58 @@ impl StoreApi for Store {
         Ok(response.into_inner().target)
     }
 
+    fn create_file_in(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        mode: u32,
+        flags: i32,
+    ) -> Result<(u64, FileDescription), StoreError> {
+        let local = self.local.as_ref().ok_or(StoreError::Local(libc::ENOSYS))?;
+        self.ensure_listed_in(ctx, &parent_of(path))?;
+        let (inode, file) = local.create(self, ctx, path, mode, Some(flags))?;
+        Ok((
+            inode,
+            FileDescription::local(
+                local.clone(),
+                file.expect("regular file created with flags"),
+            ),
+        ))
+    }
+
+    fn open_file_in(
+        &self,
+        ctx: &OperationContext,
+        inode: u64,
+        flags: i32,
+    ) -> Result<FileDescription, StoreError> {
+        let entry = self
+            .catalog_inode_in(ctx, inode)?
+            .ok_or(StoreError::NotFound)?;
+        if self.has_conflict(&entry.path) {
+            return Err(StoreError::Local(libc::EIO));
+        }
+        if let Some(local) = &self.local
+            && entry.node_id == self.node_id()
+        {
+            let file = local.open_file(ctx, &entry.path, &entry.guid, flags)?;
+            return Ok(FileDescription::local(local.clone(), file));
+        }
+        self.require_reachable(ctx, &entry.path)?;
+        let conn = self.conn_for(&entry.node_id)?;
+        let mut client = conn.client.clone();
+        let response = self
+            .rt
+            .block_on(client.open_file(ctx.request(punk_fs::OpenFileRequest {
+                path: entry.path,
+                guid: entry.guid,
+                flags,
+            })))
+            .map_err(StoreError::from)?;
+        conn.touch();
+        FileDescription::remote(conn, self.rt.clone(), response.into_inner().handle)
+    }
+
     fn read_in(
         &self,
         ctx: &OperationContext,
@@ -1294,6 +1370,7 @@ impl StoreApi for Store {
                 path: path.to_owned(),
                 offset,
                 length: size,
+                ..Default::default()
             })))
             .map_err(StoreError::from)?;
         self.conn_for(&node_id)?.touch();
@@ -1318,6 +1395,7 @@ impl StoreApi for Store {
                 path: path.to_owned(),
                 offset,
                 data: data.to_vec(),
+                ..Default::default()
             })))
             .map_err(StoreError::from)?;
         self.conn_for(&node_id)?.touch();
@@ -1339,6 +1417,7 @@ impl StoreApi for Store {
             .block_on(client.fsync_file(ctx.request(FsyncFileRequest {
                 path: path.to_owned(),
                 datasync,
+                ..Default::default()
             })))
             .map_err(StoreError::from)?;
         self.conn_for(&node_id)?.touch();
@@ -1461,6 +1540,7 @@ impl StoreApi for Store {
                 gid: changes.gid,
                 accessed_nanos: changes.accessed_nanos,
                 modified_nanos: changes.modified_nanos,
+                ..Default::default()
             })))
             .map_err(StoreError::from)?;
         self.conn_for(&node_id)?.touch();
@@ -1648,6 +1728,7 @@ impl Store {
             .rt
             .block_on(client.get_attr(ctx.request(GetAttrRequest {
                 path: path.to_owned(),
+                ..Default::default()
             })))
             .is_ok();
         if alive {

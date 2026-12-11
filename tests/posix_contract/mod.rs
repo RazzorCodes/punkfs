@@ -967,6 +967,80 @@ pub fn mmap_read(root: &Path) {
     assert_eq!(unsafe { libc::munmap(mapping, 6) }, 0);
 }
 
+/// Exercise the Linux 7+ deployment contract. Don't treat ENODEV from
+/// punkfs as a skip: on the supported kernel that would hide a regression.
+pub fn require_direct_io_mmap_test_kernel() -> bool {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").expect("read kernel release");
+    let major: u32 = release
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("parse kernel major version");
+    if major < 7 {
+        eprintln!(
+            "skipping writable direct-I/O mmap test: requires Linux 7+ (running {})",
+            release.trim()
+        );
+    }
+    major >= 7
+}
+
+/// Write through a live shared mapping and append through the same description.
+/// The caller checks the resulting bytes directly on the owner backing.
+pub fn mmap_write_then_append(path: &Path, append_at_open: bool) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(append_at_open)
+        .open(path)
+        .unwrap();
+    let fd = file.as_raw_fd();
+    let mapping = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            6,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    assert_ne!(
+        mapping,
+        libc::MAP_FAILED,
+        "writable shared mmap: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // In the second case enable append after mapping a non-append description.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) },
+        0
+    );
+    unsafe { mapping.cast::<u8>().write(b'Z') };
+    assert_eq!(
+        unsafe { libc::msync(mapping, 6, libc::MS_SYNC) },
+        0,
+        "flush the mapped overwrite"
+    );
+    assert_eq!(
+        file.write(b"!").unwrap(),
+        1,
+        "write still appends with the mapping live"
+    );
+    unsafe { mapping.cast::<u8>().add(1).write(b'Y') };
+    assert_eq!(
+        unsafe { libc::msync(mapping, 6, libc::MS_SYNC) },
+        0,
+        "flush again after appending"
+    );
+    assert_eq!(unsafe { libc::munmap(mapping, 6) }, 0);
+    file.sync_all().unwrap();
+}
+
 pub fn open_handle_replaced_destination(root: &Path) {
     let mut old = File::open(root.join("other")).unwrap();
     fs::rename(root.join("data"), root.join("other")).expect("replace an existing same-owner file");

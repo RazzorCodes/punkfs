@@ -71,6 +71,7 @@ fn functional_backing_rejects_writes_for_a_different_owner() {
             path: "/file".into(),
             offset: 0,
             data: b"changed!".to_vec(),
+            ..Default::default()
         };
         let mut req = tonic::Request::new(write.clone());
         req.metadata_mut().insert_bin(
@@ -129,6 +130,7 @@ fn functional_grpc_backing_exposes_symlinks_without_following_them() {
         let attr = service
             .get_attr(tonic::Request::new(GetAttrRequest {
                 path: "/link".into(),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -163,7 +165,8 @@ fn functional_grpc_backing_exposes_symlinks_without_following_them() {
                 .read_file(tonic::Request::new(ReadFileRequest {
                     path: "/escape/private".into(),
                     offset: 0,
-                    length: 64
+                    length: 64,
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()
@@ -175,7 +178,8 @@ fn functional_grpc_backing_exposes_symlinks_without_following_them() {
                 .write_file(tonic::Request::new(WriteFileRequest {
                     path: "/escape/private".into(),
                     offset: 0,
-                    data: b"changed".to_vec()
+                    data: b"changed".to_vec(),
+                    ..Default::default()
                 }))
                 .await
                 .unwrap_err()

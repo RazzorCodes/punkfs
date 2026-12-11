@@ -65,7 +65,8 @@ pub(crate) fn lookup_decision(
         .ok_or(OpError::NotFound)?;
     // A publication can populate the name before its first write reaches
     // the owner. Return the owner's current size for a remote regular file:
-    // the kernel may use lookup attributes to calculate an O_APPEND offset.
+    // the kernel uses size for its local file position, even though the
+    // owner decides where O_APPEND bytes are placed.
     let attr = if store.has_local_backing()
         && entry.kind == crate::core::types::FsEntryKind::File
         && entry.node_id != store.node_id()
@@ -122,10 +123,21 @@ pub(crate) fn getattr(
     fs: &Fs,
     req: &Request,
     ino: INodeNo,
-    _fh: Option<FileHandle>,
+    fh: Option<FileHandle>,
     reply: ReplyAttr,
 ) {
-    match getattr_decision(fs.store.as_ref(), &fs.context, req.uid(), req.gid(), ino.0) {
+    let result = match fh.filter(|fh| fh.0 != 0) {
+        Some(fh) => fs.description(ino, fh).and_then(|file| {
+            Ok(helpers::descriptor_attr(
+                ino.0,
+                &file.attr(&fs.context)?,
+                req.uid(),
+                req.gid(),
+            ))
+        }),
+        None => getattr_decision(fs.store.as_ref(), &fs.context, req.uid(), req.gid(), ino.0),
+    };
+    match result {
         Ok(attr) => {
             fs.log_route("getattr", ino.0);
             reply.attr(&TIMEOUT, &attr);

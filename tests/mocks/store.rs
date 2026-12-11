@@ -157,14 +157,6 @@ impl MockStore {
 
     // --- scripted stubs ------------------------------------------------
 
-    pub(crate) fn expect_read(&self, result: Result<Vec<u8>, StoreError>) {
-        self.lock().expects.read = Some(result);
-    }
-
-    pub(crate) fn expect_write(&self, result: Result<u32, StoreError>) {
-        self.lock().expects.write = Some(result);
-    }
-
     pub(crate) fn expect_statfs(&self, result: Result<StatFs, StoreError>) {
         self.lock().expects.statfs = Some(result);
     }

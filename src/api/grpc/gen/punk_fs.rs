@@ -126,6 +126,8 @@ pub struct ListDirectoryResponse {
 pub struct GetAttrRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub handle: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -147,6 +149,31 @@ pub struct ReadLinkResponse {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenFileRequest {
+    #[prost(string, tag = "1")]
+    pub path: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub guid: ::prost::alloc::string::String,
+    #[prost(int32, tag = "3")]
+    pub flags: i32,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OpenFileResponse {
+    #[prost(string, tag = "1")]
+    pub handle: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseFileRequest {
+    #[prost(string, tag = "1")]
+    pub handle: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseFileResponse {}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReadFileRequest {
     #[prost(string, tag = "1")]
     pub path: ::prost::alloc::string::String,
@@ -155,6 +182,10 @@ pub struct ReadFileRequest {
     /// Upper bound on the bytes returned. The server may answer with fewer.
     #[prost(uint32, tag = "3")]
     pub length: u32,
+    /// Never re-resolve a stale handle by name. Handle requests may send the
+    /// invalid path /.. so legacy owners fail closed if restarted or downgraded.
+    #[prost(string, tag = "4")]
+    pub handle: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -171,6 +202,11 @@ pub struct WriteFileRequest {
     pub offset: u64,
     #[prost(bytes = "vec", tag = "3")]
     pub data: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub handle: ::prost::alloc::string::String,
+    /// Current status flags, if changed by the caller since open.
+    #[prost(int32, optional, tag = "5")]
+    pub flags: ::core::option::Option<i32>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -186,6 +222,8 @@ pub struct FsyncFileRequest {
     /// Skip metadata where the platform can.
     #[prost(bool, tag = "2")]
     pub datasync: bool,
+    #[prost(string, tag = "3")]
+    pub handle: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -213,6 +251,8 @@ pub struct SetAttrRequest {
     pub accessed_nanos: ::core::option::Option<u32>,
     #[prost(uint32, optional, tag = "9")]
     pub modified_nanos: ::core::option::Option<u32>,
+    #[prost(string, tag = "10")]
+    pub handle: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -360,10 +400,9 @@ pub mod punk_fs_client {
     ///
     /// Identity: every entry carries a `guid` which is the punkfs identity of
     /// that entry. Inodes are never sent — they are a purely local FUSE
-    /// detail, allocated by each client. Requests are addressed by logical
-    /// path for now; addressing by guid is the intended direction once the
-    /// catalog owns assignment, which is also why `guid` is already carried in
-    /// every `FileAttr`.
+    /// detail, allocated by each client. Namespace requests use logical paths.
+    /// OpenFile validates the expected GUID at the owner, and returns an opaque
+    /// owner handle for subsequent I/O on the same file description.
     ///
     /// This iteration serves the read/write path against a single backing
     /// folder on one machine. Remote namespace creation is absent: combined
@@ -473,7 +512,7 @@ pub mod punk_fs_client {
                 .insert(GrpcMethod::new("punk_fs.PunkFs", "ListDirectory"));
             self.inner.unary(req, path, codec).await
         }
-        /// Attributes of one path, without following the final symlink.
+        /// Attributes of an open file or a path, without following the final symlink.
         pub async fn get_attr(
             &mut self,
             request: impl tonic::IntoRequest<super::GetAttrRequest>,
@@ -540,8 +579,53 @@ pub mod punk_fs_client {
             req.extensions_mut().insert(GrpcMethod::new("punk_fs.PunkFs", "ReadFile"));
             self.inner.unary(req, path, codec).await
         }
-        /// Positional write. Returns how many bytes were written, which may be
-        /// short only on a non-blocking partial write.
+        pub async fn open_file(
+            &mut self,
+            request: impl tonic::IntoRequest<super::OpenFileRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::OpenFileResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/punk_fs.PunkFs/OpenFile");
+            let mut req = request.into_request();
+            req.extensions_mut().insert(GrpcMethod::new("punk_fs.PunkFs", "OpenFile"));
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn release_file(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReleaseFileRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseFileResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/punk_fs.PunkFs/ReleaseFile",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("punk_fs.PunkFs", "ReleaseFile"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Write using the open description's mode, or positionally for a legacy
+        /// path request. Returns the bytes actually written; a write may be short.
         pub async fn write_file(
             &mut self,
             request: impl tonic::IntoRequest<super::WriteFileRequest>,
@@ -563,7 +647,7 @@ pub mod punk_fs_client {
             req.extensions_mut().insert(GrpcMethod::new("punk_fs.PunkFs", "WriteFile"));
             self.inner.unary(req, path, codec).await
         }
-        /// Durability barrier for a path.
+        /// Durability barrier for an open file or a path.
         pub async fn fsync_file(
             &mut self,
             request: impl tonic::IntoRequest<super::FsyncFileRequest>,
@@ -812,7 +896,7 @@ pub mod punk_fs_server {
             tonic::Response<super::ListDirectoryResponse>,
             tonic::Status,
         >;
-        /// Attributes of one path, without following the final symlink.
+        /// Attributes of an open file or a path, without following the final symlink.
         async fn get_attr(
             &self,
             request: tonic::Request<super::GetAttrRequest>,
@@ -834,8 +918,22 @@ pub mod punk_fs_server {
             tonic::Response<super::ReadFileResponse>,
             tonic::Status,
         >;
-        /// Positional write. Returns how many bytes were written, which may be
-        /// short only on a non-blocking partial write.
+        async fn open_file(
+            &self,
+            request: tonic::Request<super::OpenFileRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::OpenFileResponse>,
+            tonic::Status,
+        >;
+        async fn release_file(
+            &self,
+            request: tonic::Request<super::ReleaseFileRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseFileResponse>,
+            tonic::Status,
+        >;
+        /// Write using the open description's mode, or positionally for a legacy
+        /// path request. Returns the bytes actually written; a write may be short.
         async fn write_file(
             &self,
             request: tonic::Request<super::WriteFileRequest>,
@@ -843,7 +941,7 @@ pub mod punk_fs_server {
             tonic::Response<super::WriteFileResponse>,
             tonic::Status,
         >;
-        /// Durability barrier for a path.
+        /// Durability barrier for an open file or a path.
         async fn fsync_file(
             &self,
             request: tonic::Request<super::FsyncFileRequest>,
@@ -912,10 +1010,9 @@ pub mod punk_fs_server {
     ///
     /// Identity: every entry carries a `guid` which is the punkfs identity of
     /// that entry. Inodes are never sent — they are a purely local FUSE
-    /// detail, allocated by each client. Requests are addressed by logical
-    /// path for now; addressing by guid is the intended direction once the
-    /// catalog owns assignment, which is also why `guid` is already carried in
-    /// every `FileAttr`.
+    /// detail, allocated by each client. Namespace requests use logical paths.
+    /// OpenFile validates the expected GUID at the owner, and returns an opaque
+    /// owner handle for subsequent I/O on the same file description.
     ///
     /// This iteration serves the read/write path against a single backing
     /// folder on one machine. Remote namespace creation is absent: combined
@@ -1155,6 +1252,94 @@ pub mod punk_fs_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ReadFileSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/punk_fs.PunkFs/OpenFile" => {
+                    #[allow(non_camel_case_types)]
+                    struct OpenFileSvc<T: PunkFs>(pub Arc<T>);
+                    impl<T: PunkFs> tonic::server::UnaryService<super::OpenFileRequest>
+                    for OpenFileSvc<T> {
+                        type Response = super::OpenFileResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::OpenFileRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as PunkFs>::open_file(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = OpenFileSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/punk_fs.PunkFs/ReleaseFile" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReleaseFileSvc<T: PunkFs>(pub Arc<T>);
+                    impl<
+                        T: PunkFs,
+                    > tonic::server::UnaryService<super::ReleaseFileRequest>
+                    for ReleaseFileSvc<T> {
+                        type Response = super::ReleaseFileResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReleaseFileRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as PunkFs>::release_file(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReleaseFileSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

@@ -23,12 +23,11 @@ use crate::core::types::FsEntryKind;
 use crate::filesystem::filesystem::Fs;
 use crate::store::{StatFs, StoreApi};
 
-/// Apply the requested attribute changes to `ino`; returns the new attrs.
-/// Handle-based identity guarantees, including `ftruncate` after rename or
-/// unlink, remain deferred.
+/// Apply the changes to the descriptor when supplied, otherwise to the name.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn setattr_decision(
-    store: &dyn StoreApi,
+fn setattr_decision(
+    fs: &Fs,
+    fh: Option<FileHandle>,
     ctx: &crate::telemetry::OperationContext,
     uid: u32,
     gid: u32,
@@ -45,7 +44,6 @@ pub(crate) fn setattr_decision(
     bkuptime: Option<SystemTime>,
     flags: Option<BsdFileFlags>,
 ) -> OpResult<FileAttr> {
-    let path = helpers::path_of(store, ctx, ino)?;
     if ctime.is_some()
         || crtime.is_some()
         || chgtime.is_some()
@@ -80,20 +78,23 @@ pub(crate) fn setattr_decision(
     };
     let (accessed_unix, accessed_nanos) = split_time(atime)?;
     let (modified_unix, modified_nanos) = split_time(mtime)?;
-    let result = store.setattr_in(
-        ctx,
-        &path,
-        crate::store::SetattrChanges {
-            mode,
-            uid: uid_change,
-            gid: gid_change,
-            size,
-            accessed_unix,
-            modified_unix,
-            accessed_nanos,
-            modified_nanos,
-        },
-    );
+    let changes = crate::store::SetattrChanges {
+        mode,
+        uid: uid_change,
+        gid: gid_change,
+        size,
+        accessed_unix,
+        modified_unix,
+        accessed_nanos,
+        modified_nanos,
+    };
+    let fh = fh.filter(|fh| fh.0 != 0);
+    let result = if let Some(fh) = fh {
+        fs.description(INodeNo(ino), fh)?.setattr(ctx, changes)
+    } else {
+        let path = helpers::path_of(fs.store.as_ref(), ctx, ino)?;
+        fs.store.setattr_in(ctx, &path, changes)
+    };
     if let Some(logger) = crate::telemetry::global() {
         let severity = if result.is_ok() {
             crate::telemetry::Severity::Debug
@@ -114,7 +115,12 @@ pub(crate) fn setattr_decision(
             logger.emit_in(ctx, event);
         }
     }
-    Ok(helpers::attr_from(ino, &result?, uid, gid))
+    let attr = result?;
+    Ok(if fh.is_some() {
+        helpers::descriptor_attr(ino, &attr, uid, gid)
+    } else {
+        helpers::attr_from(ino, &attr, uid, gid)
+    })
 }
 
 /// Remove the file `parent`/`name`.
@@ -229,7 +235,7 @@ pub(crate) fn setattr(
     atime: Option<TimeOrNow>,
     mtime: Option<TimeOrNow>,
     ctime: Option<SystemTime>,
-    _fh: Option<FileHandle>,
+    fh: Option<FileHandle>,
     crtime: Option<SystemTime>,
     chgtime: Option<SystemTime>,
     bkuptime: Option<SystemTime>,
@@ -237,7 +243,8 @@ pub(crate) fn setattr(
     reply: ReplyAttr,
 ) {
     let result = setattr_decision(
-        fs.store.as_ref(),
+        fs,
+        fh,
         &fs.context,
         req.uid(),
         req.gid(),

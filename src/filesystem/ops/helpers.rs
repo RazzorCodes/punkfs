@@ -63,6 +63,14 @@ pub(crate) fn attr_from(inode: u64, attr: &FileAttrData, _uid: u32, _gid: u32) -
     }
 }
 
+/// Descriptor metadata is live: zero links means the opened inode has been
+/// unlinked, rather than that catalog metadata is missing.
+pub(crate) fn descriptor_attr(inode: u64, attr: &FileAttrData, uid: u32, gid: u32) -> FileAttr {
+    let mut reply = attr_from(inode, attr, uid, gid);
+    reply.nlink = attr.stat.nlink;
+    reply
+}
+
 /// Attributes for `inode`, or `None` if the store has no such entry.
 #[cfg(test)]
 pub(crate) fn attr_for(store: &dyn StoreApi, inode: u64, uid: u32, gid: u32) -> Option<FileAttr> {

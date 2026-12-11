@@ -4,8 +4,10 @@
 use crate::filesystem::ops::helpers;
 use crate::filesystem::ops::{dir, file, lookup, meta, misc};
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use fuser::FileHandle;
@@ -15,7 +17,14 @@ use fuser::MountOption;
 use fuser::ReplyAttr;
 use fuser::Request;
 
-use crate::store::{CreateEntry, StoreApi};
+use crate::filesystem::ops::error::{OpError, OpResult};
+use crate::store::{CreateEntry, FileDescription, StoreApi};
+
+#[derive(Default)]
+struct OpenDescriptions {
+    next: AtomicU64,
+    files: Mutex<HashMap<u64, (INodeNo, Arc<FileDescription>)>>,
+}
 
 /// The `fs` itself: implements the fuser `Filesystem` trait below.
 ///
@@ -26,6 +35,7 @@ pub struct Fs {
     /// Shared store; callbacks never bind their context into the store.
     pub(crate) store: Arc<dyn StoreApi>,
     pub(crate) context: crate::telemetry::OperationContext,
+    descriptions: Arc<OpenDescriptions>,
     route_console: bool,
 }
 
@@ -51,9 +61,80 @@ impl Fs {
     fn for_operation(&self) -> Self {
         Self {
             store: self.store.clone(),
+            descriptions: self.descriptions.clone(),
             context: crate::telemetry::OperationContext::new(),
             route_console: self.route_console,
         }
+    }
+
+    pub(crate) fn open_description(&self, inode: INodeNo, flags: i32) -> OpResult<FileHandle> {
+        let description = self
+            .store
+            .open_file_in(&self.context, inode.0, flags)
+            .map_err(|err| match OpError::from(err) {
+                // ENOSYS can tell FUSE to skip future OPEN requests entirely.
+                // An old owner must fail this open, not disable descriptors.
+                OpError::Unsupported | OpError::Local(libc::ENOSYS) => {
+                    OpError::Local(libc::EOPNOTSUPP)
+                }
+                err => err,
+            })?;
+        Ok(self.retain_description(inode, description))
+    }
+
+    fn retain_description(&self, inode: INodeNo, description: FileDescription) -> FileHandle {
+        // Directory handles use zero; regular-file handles are per open.
+        let fh = self.descriptions.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.descriptions
+            .files
+            .lock()
+            .unwrap()
+            .insert(fh, (inode, Arc::new(description)));
+        FileHandle(fh)
+    }
+
+    pub(crate) fn description(
+        &self,
+        inode: INodeNo,
+        fh: FileHandle,
+    ) -> OpResult<Arc<FileDescription>> {
+        self.descriptions
+            .files
+            .lock()
+            .unwrap()
+            .get(&fh.0)
+            .filter(|(opened_inode, _)| *opened_inode == inode)
+            .map(|(_, file)| file.clone())
+            .ok_or(OpError::Local(libc::EBADF))
+    }
+
+    pub(crate) fn release_description(&self, inode: INodeNo, fh: FileHandle) -> OpResult<()> {
+        let file = {
+            let mut files = self.descriptions.files.lock().unwrap();
+            if files
+                .get(&fh.0)
+                .is_none_or(|(opened_inode, _)| *opened_inode != inode)
+            {
+                return Err(OpError::Local(libc::EBADF));
+            }
+            files.remove(&fh.0).expect("checked handle").1
+        };
+        self.close_description(&file)
+    }
+
+    fn close_description(&self, file: &FileDescription) -> OpResult<()> {
+        file.release(&self.context).map_err(|err| {
+            if let Some(logger) = crate::telemetry::global() {
+                let mut event = crate::telemetry::Event::new(
+                    crate::telemetry::Severity::Warning,
+                    "filesystem.handle",
+                    "owner descriptor release failed",
+                );
+                event.operation = Some("release".into());
+                logger.emit_in(&self.context, event);
+            }
+            OpError::from(err)
+        })
     }
 
     /// Report the selected cached owner; directories are labeled as merged
@@ -133,6 +214,7 @@ impl Fs {
     pub(crate) fn with_store(store: Box<dyn StoreApi>) -> Self {
         Fs {
             store: Arc::from(store),
+            descriptions: Arc::default(),
             context: crate::telemetry::OperationContext::new(),
             route_console: false,
         }
@@ -151,6 +233,7 @@ impl Fs {
     ) -> Result<fuser::BackgroundSession, Box<dyn std::error::Error>> {
         let fs = Self {
             store: options.store,
+            descriptions: Arc::default(),
             context: crate::telemetry::OperationContext::new(),
             route_console: options.route_console,
         };
@@ -160,9 +243,55 @@ impl Fs {
     }
 }
 
+fn has_direct_mmap_writeback() -> bool {
+    // Linux 6.6–6.8 advertise the flag but don't register a writable
+    // direct-I/O mapping for normal FUSE page writeback. Require both the
+    // newer writeback path and the negotiated bit, not the bit alone.
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .and_then(|release| {
+            let mut parts = release.trim().split(['.', '-']);
+            let major = parts.next()?.parse::<u32>().ok()?;
+            let minor = parts.next()?.parse::<u32>().ok()?;
+            Some((major, minor) >= (6, 9))
+        })
+        .unwrap_or(false)
+}
+
 /// The single `impl Filesystem for Fs`. Every method delegates to the free
 /// function of the same name in its op module.
 impl Filesystem for Fs {
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        // If unavailable, the kernel uses a separate SETATTR for O_TRUNC.
+        let _ = config.add_capabilities(fuser::InitFlags::FUSE_ATOMIC_O_TRUNC);
+        // Keep ordinary writes direct but allow shared mappings on kernels
+        // that can write their dirty pages back separately.
+        let mmap = has_direct_mmap_writeback()
+            && config
+                .add_capabilities(fuser::InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP)
+                .is_ok();
+        if let Some(logger) = crate::telemetry::global() {
+            let mut event = crate::telemetry::Event::new(
+                crate::telemetry::Severity::Debug,
+                "filesystem.mount",
+                "FUSE shared mapping capability negotiation completed",
+            );
+            event.operation = Some("init".into());
+            event
+                .fields
+                .insert("direct_io_allow_mmap".into(), serde_json::json!(mmap));
+            logger.emit_in(&self.for_operation().context, event);
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self) {
+        let remaining = std::mem::take(&mut *self.descriptions.files.lock().unwrap());
+        for (_, (_, file)) in remaining {
+            let _ = self.for_operation().close_description(&file);
+        }
+    }
+
     // lookup.rs
     /// Resolve `name` (a child of directory `parent`) to an inode and its
     /// attrs. Triggered by every stat-like call and as the first half of
@@ -410,29 +539,40 @@ impl Filesystem for Fs {
         name: &std::ffi::OsStr,
         mode: u32,
         umask: u32,
-        _flags: i32,
+        flags: i32,
         reply: fuser::ReplyCreate,
     ) {
         let operation = self.for_operation();
-        let result = helpers_for_create::entry(
-            &operation,
-            req,
-            parent.0,
-            name,
-            CreateEntry::File {
-                mode: mode & !umask,
-            },
-        );
+        let result: OpResult<_> = (|| {
+            let path = helpers_for_create::path(
+                operation.store.as_ref(),
+                &operation.context,
+                parent.0,
+                name,
+            )?;
+            let (inode, description) =
+                operation
+                    .store
+                    .create_file_in(&operation.context, &path, mode & !umask, flags)?;
+            let attr = crate::filesystem::ops::helpers::attr_or_not_found(
+                operation.store.as_ref(),
+                &operation.context,
+                inode,
+                req.uid(),
+                req.gid(),
+            )?;
+            let fh = operation.retain_description(attr.ino, description);
+            Ok((attr, fh))
+        })();
         match result {
-            Ok(attr) => {
-                let inode = attr.ino.0;
-                operation.log_route("create", inode);
+            Ok((attr, fh)) => {
+                operation.log_route("create", attr.ino.0);
                 reply.created(
                     &crate::TIMEOUT,
                     &attr,
                     fuser::Generation(0),
-                    FileHandle(inode),
-                    fuser::FopenFlags::empty(),
+                    fh,
+                    file::open_reply_flags(flags),
                 );
             }
             Err(e) => reply.error(e.errno()),
@@ -669,12 +809,20 @@ pub(super) mod helpers_for_create {
         name: &OsStr,
         kind: CreateEntry,
     ) -> OpResult<u64> {
+        Ok(store.create_in(ctx, &path(store, ctx, parent, name)?, kind)?)
+    }
+
+    pub(super) fn path(
+        store: &dyn crate::StoreApi,
+        ctx: &crate::telemetry::OperationContext,
+        parent: u64,
+        name: &OsStr,
+    ) -> OpResult<String> {
         if name == "." || name == ".." || name.as_encoded_bytes().contains(&b'/') || name.is_empty()
         {
             return Err(OpError::InvalidInput);
         }
-        let path = helpers::child_path(&helpers::path_of(store, ctx, parent)?, name)?;
-        Ok(store.create_in(ctx, &path, kind)?)
+        helpers::child_path(&helpers::path_of(store, ctx, parent)?, name)
     }
 }
 

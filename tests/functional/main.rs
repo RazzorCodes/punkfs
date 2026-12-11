@@ -16,6 +16,7 @@ mod shared_posix_contract;
 
 mod config;
 mod correlation;
+mod descriptors;
 mod merge;
 mod metadata_cache;
 mod multinode;

@@ -3,13 +3,13 @@
 //! The root descriptor is opened before mounting. Relative operations use
 //! `/proc/self/fd` so they do not traverse the FUSE mount recursively.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::core::backing::{Backing, SafePath};
+use crate::core::backing::{Backing, OpenFile, SafePath};
 use crate::core::types::FsEntry;
 use crate::core::types::{FileAttrData, misc::xattr};
 use crate::store::{SetattrChanges, StatFs, Store, StoreApi, StoreError};
@@ -226,8 +226,9 @@ impl Local {
         ctx: &OperationContext,
         path: &str,
         mode: u32,
-        directory: bool,
-    ) -> Result<u64, StoreError> {
+        file_flags: Option<i32>,
+    ) -> Result<(u64, Option<OpenFile>), StoreError> {
+        let directory = file_flags.is_none();
         let result = (|| {
             let _guard = self.mutation.lock().unwrap();
             let parent = path
@@ -241,27 +242,37 @@ impl Local {
             }
             self.ensure_parents(path)?;
             let real = self.real(path)?;
-            if directory {
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(mode & 0o7777).create(&real)
+            let file = if let Some(flags) = file_flags {
+                Some(
+                    self.backing
+                        .create_file(path, &real, mode, flags)
+                        .map_err(error)?,
+                )
             } else {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
+                fs::DirBuilder::new()
                     .mode(mode & 0o7777)
-                    .open(&real)
-                    .map(|_| ())
-            }
-            .map_err(error)?;
-            match self
-                .entry(path)
-                .and_then(|entry| store.upsert_local_in(ctx, entry))
-            {
+                    .create(&real)
+                    .map_err(error)?;
+                None
+            };
+            let entry = match &file {
+                Some(file) => file.attr().map_err(error).map(|attr| FsEntry {
+                    inode: 0,
+                    path: path.into(),
+                    guid: attr.guid.clone(),
+                    kind: attr.kind,
+                    node_id: self.backing.node_id().into(),
+                    availability: crate::core::types::Availability::Available,
+                    attr,
+                }),
+                None => self.entry(path),
+            };
+            match entry.and_then(|entry| store.upsert_local_in(ctx, entry)) {
                 Ok(inode) => {
                     if !directory && let Some(publisher) = self.publisher.lock().unwrap().as_ref() {
                         publisher.created(ctx, path);
                     }
-                    Ok(inode)
+                    Ok((inode, file))
                 }
                 Err(e) => {
                     let rollback = if directory {
@@ -301,6 +312,25 @@ impl Local {
     ) -> Result<T, StoreError> {
         self.log(ctx, op, &result.as_ref().map(|_| ()).map_err(Clone::clone));
         result
+    }
+
+    pub(super) fn file_io<T>(
+        &self,
+        ctx: &OperationContext,
+        op: &str,
+        result: io::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.logged(ctx, op, result.map_err(error))
+    }
+
+    pub(super) fn open_file(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        guid: &str,
+        flags: i32,
+    ) -> Result<crate::core::backing::OpenFile, StoreError> {
+        self.file_io(ctx, "open", self.backing.open_file(path, guid, flags))
     }
 
     pub(super) fn read(

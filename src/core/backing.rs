@@ -4,10 +4,11 @@
 //! neither adapter resolves the root through the merged mountpoint.
 use crate::core::types::{Access, FileAttrData, FileTimes, FsEntryKind, Stat};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 const GUID_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x6ba7b810_9dad_11d1_80b4_00c04fd430c8);
@@ -27,6 +28,98 @@ impl std::ops::Deref for SafePath {
     type Target = Path;
     fn deref(&self) -> &Path {
         &self.path
+    }
+}
+
+/// A real open file description. The lock only couples a status-flag change
+/// to a write on this particular description; independent opens never share it.
+#[derive(Debug)]
+pub(crate) struct OpenFile {
+    file: File,
+    write_lock: Mutex<()>,
+    guid: String,
+}
+
+impl OpenFile {
+    pub(crate) fn read(&self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        let mut data = vec![0; size as usize];
+        let count = self.file.read_at(&mut data, offset)?;
+        data.truncate(count);
+        Ok(data)
+    }
+
+    pub(crate) fn write(&self, offset: u64, data: &[u8], flags: Option<i32>) -> io::Result<u32> {
+        let _guard = self.write_lock.lock().unwrap();
+        let fd = self.file.as_raw_fd();
+        let current = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if current < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let append = flags.unwrap_or(current) & libc::O_APPEND;
+        let wanted = (current & !libc::O_APPEND) | append;
+        if wanted != current && unsafe { libc::fcntl(fd, libc::F_SETFL, wanted) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // One native write per request; never retry a short append as a new
+        // append here. Linux pwrite on an O_APPEND fd also ignores the offset,
+        // so ensure the flag is clear before using positional I/O.
+        let count = if append != 0 {
+            (&self.file).write(data)?
+        } else {
+            self.file.write_at(data, offset)?
+        };
+        u32::try_from(count).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
+    }
+
+    pub(crate) fn fsync(&self, datasync: bool) -> io::Result<()> {
+        if datasync {
+            self.file.sync_data()
+        } else {
+            self.file.sync_all()
+        }
+    }
+
+    pub(crate) fn attr(&self) -> io::Result<FileAttrData> {
+        Ok(Backing::metadata_attr(
+            self.file.metadata()?,
+            self.guid.clone(),
+        ))
+    }
+
+    pub(crate) fn setattr(&self, c: crate::store::SetattrChanges) -> io::Result<FileAttrData> {
+        if c.accessed_nanos.is_some_and(|n| n >= 1_000_000_000)
+            || c.modified_nanos.is_some_and(|n| n >= 1_000_000_000)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let fd = self.file.as_raw_fd();
+        if (c.uid.is_some() || c.gid.is_some())
+            && unsafe { libc::fchown(fd, c.uid.unwrap_or(u32::MAX), c.gid.unwrap_or(u32::MAX)) }
+                != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if let Some(mode) = c.mode {
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+        }
+        if let Some(size) = c.size {
+            self.file.set_len(size)?;
+        }
+        if c.accessed_unix.is_some() || c.modified_unix.is_some() {
+            let time = |secs: Option<i64>, nanos: Option<u32>| libc::timespec {
+                tv_sec: secs.unwrap_or(0) as libc::time_t,
+                tv_nsec: secs.map_or(libc::UTIME_OMIT, |_| nanos.unwrap_or(0) as libc::c_long),
+            };
+            let times = [
+                time(c.accessed_unix, c.accessed_nanos),
+                time(c.modified_unix, c.modified_nanos),
+            ];
+            if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        self.attr()
     }
 }
 
@@ -193,6 +286,71 @@ impl Backing {
         Ok(())
     }
 
+    fn file_flags(flags: i32) -> io::Result<i32> {
+        let access = flags & libc::O_ACCMODE;
+        if !matches!(access, libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok(access
+            | (flags & (libc::O_APPEND | libc::O_TRUNC | libc::O_SYNC | libc::O_DSYNC))
+            | libc::O_CLOEXEC)
+    }
+
+    pub(crate) fn create_file(
+        &self,
+        logical: &str,
+        real: &SafePath,
+        mode: u32,
+        flags: i32,
+    ) -> io::Result<OpenFile> {
+        let flags = Self::file_flags(flags)? | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL;
+        let path = std::ffi::CString::new(real.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let fd = unsafe { libc::open(path.as_ptr(), flags, mode & 0o7777) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let pinned = PathBuf::from(format!("/proc/self/fd/{fd}"));
+        let guid = self.guid_for(logical, &pinned, true);
+        Ok(OpenFile {
+            file,
+            write_lock: Mutex::new(()),
+            guid,
+        })
+    }
+
+    pub(crate) fn open_file(&self, logical: &str, guid: &str, flags: i32) -> io::Result<OpenFile> {
+        let flags = Self::file_flags(flags)?;
+        // Pin first so a replacement cannot be opened (or truncated) between
+        // identity validation and opening the file with the requested access.
+        let pinned = self.existing(logical)?;
+        let meta = pinned._descriptor.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::from_raw_os_error(if meta.is_dir() {
+                libc::EISDIR
+            } else {
+                libc::EINVAL
+            }));
+        }
+        let actual =
+            guid_xattr(&pinned.path, true).unwrap_or_else(|| derived_guid(&self.node_id, logical));
+        if actual != guid {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        let path = std::ffi::CString::new(pinned.path.as_os_str().as_encoded_bytes())
+            .expect("proc descriptor path");
+        let fd = unsafe { libc::open(path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OpenFile {
+            file: unsafe { File::from_raw_fd(fd) },
+            write_lock: Mutex::new(()),
+            guid: actual,
+        })
+    }
+
     pub(crate) fn read(&self, logical: &str, offset: u64, size: u32) -> io::Result<Vec<u8>> {
         let file = self.open_relative(Self::relative(logical)?, libc::O_RDONLY)?;
         let mut data = vec![0; size as usize];
@@ -243,23 +401,23 @@ impl Backing {
     ///
     /// First assignment uses exclusive xattr creation so simultaneous local
     /// and inbound reads observe the same valid identity.
-    fn guid_for(&self, logical: &str, real: &Path) -> String {
+    fn guid_for(&self, logical: &str, real: &Path, follow: bool) -> String {
         let _guard = self.guid_lock.lock().unwrap();
-        if let Some(guid) = read_guid_xattr(real) {
+        if let Some(guid) = guid_xattr(real, follow) {
             return guid;
         }
 
         let minted = uuid::Uuid::new_v4().to_string();
-        if set_guid_xattr(real, &minted, libc::XATTR_CREATE) {
+        if set_guid_xattr(real, &minted, libc::XATTR_CREATE, follow) {
             return minted;
         }
         // Another process may have won first assignment.
-        if let Some(guid) = read_guid_xattr(real) {
+        if let Some(guid) = guid_xattr(real, follow) {
             return guid;
         }
         // Replace an invalid existing xattr, but never silently replace a
         // valid identity produced by another request in this process.
-        if set_guid_xattr(real, &minted, libc::XATTR_REPLACE) {
+        if set_guid_xattr(real, &minted, libc::XATTR_REPLACE, follow) {
             return minted;
         }
         derived_guid(&self.node_id, logical)
@@ -268,6 +426,13 @@ impl Backing {
     /// Read a path's attributes without following a final symlink.
     pub(crate) fn attr_for(&self, logical: &str, real: &Path) -> io::Result<FileAttrData> {
         let meta = std::fs::symlink_metadata(real)?;
+        Ok(Self::metadata_attr(
+            meta,
+            self.guid_for(logical, real, false),
+        ))
+    }
+
+    fn metadata_attr(meta: std::fs::Metadata, guid: String) -> FileAttrData {
         let file_type = meta.file_type();
 
         let kind = if file_type.is_symlink() {
@@ -286,8 +451,8 @@ impl Backing {
             FsEntryKind::File
         };
 
-        Ok(FileAttrData {
-            guid: self.guid_for(logical, real),
+        FileAttrData {
+            guid,
             kind,
             times: FileTimes {
                 accessed: meta.accessed().unwrap_or(UNIX_EPOCH),
@@ -317,7 +482,7 @@ impl Backing {
                 nlink: meta.nlink() as u32,
                 flags: 0,
             },
-        })
+        }
     }
 }
 
@@ -334,20 +499,30 @@ pub(crate) fn derived_guid(node_id: &str, logical: &str) -> String {
 ///
 /// A malformed or empty xattr is treated as absent rather than an error: a
 /// garbage value must not make a healthy file unreadable.
+#[cfg(test)]
 pub(crate) fn read_guid_xattr(path: &Path) -> Option<String> {
+    guid_xattr(path, false)
+}
+
+fn guid_xattr(path: &Path, follow: bool) -> Option<String> {
+    let get = if follow {
+        libc::getxattr
+    } else {
+        libc::lgetxattr
+    };
     let name = std::ffi::CString::new(GUID_XATTR).ok()?;
     let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
 
     // lgetxattr: do not follow a final symlink, matching `attr_for`'s use of
     // `symlink_metadata`.
-    let size = unsafe { libc::lgetxattr(cpath.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    let size = unsafe { get(cpath.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
     if size <= 0 {
         return None;
     }
 
     let mut buf = vec![0u8; size as usize];
     let read = unsafe {
-        libc::lgetxattr(
+        get(
             cpath.as_ptr(),
             name.as_ptr(),
             buf.as_mut_ptr().cast(),
@@ -372,10 +547,15 @@ pub(crate) fn read_guid_xattr(path: &Path) -> Option<String> {
 /// support and the caller falls back to a derived guid.
 #[cfg(test)]
 pub(crate) fn write_guid_xattr(path: &Path, guid: &str) -> bool {
-    set_guid_xattr(path, guid, 0)
+    set_guid_xattr(path, guid, 0, false)
 }
 
-fn set_guid_xattr(path: &Path, guid: &str, flags: i32) -> bool {
+fn set_guid_xattr(path: &Path, guid: &str, flags: i32, follow: bool) -> bool {
+    let set = if follow {
+        libc::setxattr
+    } else {
+        libc::lsetxattr
+    };
     let (Ok(name), Ok(cpath)) = (
         std::ffi::CString::new(GUID_XATTR),
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()),
@@ -384,7 +564,7 @@ fn set_guid_xattr(path: &Path, guid: &str, flags: i32) -> bool {
     };
 
     unsafe {
-        libc::lsetxattr(
+        set(
             cpath.as_ptr(),
             name.as_ptr(),
             guid.as_ptr().cast(),

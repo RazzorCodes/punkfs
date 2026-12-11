@@ -478,6 +478,7 @@ fn nodes_serve_only_their_own_backing_and_mount_bidirectionally() {
                 path: "/b.txt".into(),
                 offset: 0,
                 length: 100,
+                ..Default::default()
             }))
             .await
             .unwrap_err();

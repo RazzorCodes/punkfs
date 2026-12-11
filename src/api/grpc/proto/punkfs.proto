@@ -5,10 +5,9 @@ package punk_fs;
 //
 // Identity: every entry carries a `guid` which is the punkfs identity of
 // that entry. Inodes are never sent — they are a purely local FUSE
-// detail, allocated by each client. Requests are addressed by logical
-// path for now; addressing by guid is the intended direction once the
-// catalog owns assignment, which is also why `guid` is already carried in
-// every `FileAttr`.
+// detail, allocated by each client. Namespace requests use logical paths.
+// OpenFile validates the expected GUID at the owner, and returns an opaque
+// owner handle for subsequent I/O on the same file description.
 //
 // This iteration serves the read/write path against a single backing
 // folder on one machine. Remote namespace creation is absent: combined
@@ -17,7 +16,7 @@ service PunkFs {
   // Directory contents, including the guid/attrs of each child.
   rpc ListDirectory(ListDirectoryRequest) returns (ListDirectoryResponse);
 
-  // Attributes of one path, without following the final symlink.
+  // Attributes of an open file or a path, without following the final symlink.
   rpc GetAttr(GetAttrRequest) returns (GetAttrResponse);
 
   // Return the exact target bytes of a symlink without following it.
@@ -27,11 +26,14 @@ service PunkFs {
   // an empty response means the offset is at or past EOF.
   rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
 
-  // Positional write. Returns how many bytes were written, which may be
-  // short only on a non-blocking partial write.
+  rpc OpenFile(OpenFileRequest) returns (OpenFileResponse);
+  rpc ReleaseFile(ReleaseFileRequest) returns (ReleaseFileResponse);
+
+  // Write using the open description's mode, or positionally for a legacy
+  // path request. Returns the bytes actually written; a write may be short.
   rpc WriteFile(WriteFileRequest) returns (WriteFileResponse);
 
-  // Durability barrier for a path.
+  // Durability barrier for an open file or a path.
   rpc FsyncFile(FsyncFileRequest) returns (FsyncFileResponse);
 
   // Apply attribute changes. Fields left unset are not modified.
@@ -156,6 +158,7 @@ message ListDirectoryResponse {
 
 message GetAttrRequest {
   string path = 1;
+  string handle = 2;
 }
 
 message GetAttrResponse {
@@ -172,6 +175,17 @@ message ReadLinkResponse {
   bytes target = 1;
 }
 
+// --- Open file descriptions ------------------------------------------------
+
+message OpenFileRequest {
+  string path = 1;
+  string guid = 2;
+  int32 flags = 3;
+}
+message OpenFileResponse { string handle = 1; }
+message ReleaseFileRequest { string handle = 1; }
+message ReleaseFileResponse {}
+
 // --- ReadFile --------------------------------------------------------------
 
 message ReadFileRequest {
@@ -179,6 +193,9 @@ message ReadFileRequest {
   uint64 offset = 2;
   // Upper bound on the bytes returned. The server may answer with fewer.
   uint32 length = 3;
+  // Never re-resolve a stale handle by name. Handle requests may send the
+  // invalid path /.. so legacy owners fail closed if restarted or downgraded.
+  string handle = 4;
 }
 
 message ReadFileResponse {
@@ -191,6 +208,9 @@ message WriteFileRequest {
   string path = 1;
   uint64 offset = 2;
   bytes data = 3;
+  string handle = 4;
+  // Current status flags, if changed by the caller since open.
+  optional int32 flags = 5;
 }
 
 message WriteFileResponse {
@@ -203,6 +223,7 @@ message FsyncFileRequest {
   string path = 1;
   // Skip metadata where the platform can.
   bool datasync = 2;
+  string handle = 3;
 }
 
 message FsyncFileResponse {}
@@ -221,6 +242,7 @@ message SetAttrRequest {
   optional uint32 gid = 7;
   optional uint32 accessed_nanos = 8;
   optional uint32 modified_nanos = 9;
+  string handle = 10;
 }
 
 message SetAttrResponse {

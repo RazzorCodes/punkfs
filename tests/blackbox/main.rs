@@ -517,6 +517,155 @@ fn blackbox_append_after_another_mount_grows_file_uses_current_eof() {
     a.stop();
 }
 
+#[test]
+fn blackbox_writable_mmap_and_append_update_owner() {
+    if !require_fuse() || !posix_contract::require_direct_io_mmap_test_kernel() {
+        return;
+    }
+    let addrs = addresses(2);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::write(first.path().join("local"), b"abcdef").unwrap();
+    std::fs::write(first.path().join("remote"), b"abcdef").unwrap();
+    let mut a = Node::start("a", first, addrs[0], &[("b".into(), addrs[1])]);
+    let mut b = Node::start("b", second, addrs[1], &[("a".into(), addrs[0])]);
+    let remote = b.path().join("remote");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&remote).is_err() {
+        assert!(Instant::now() < deadline, "owner file not visible");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    posix_contract::mmap_write_then_append(&a.path().join("local"), true);
+    posix_contract::mmap_write_then_append(&remote, false);
+    b.stop();
+    a.stop();
+    for name in ["local", "remote"] {
+        assert_eq!(std::fs::read(a.path().join(name)).unwrap(), b"ZYcdef!");
+    }
+}
+
+fn concurrent_owner_append(node_count: usize) {
+    use std::io::Write;
+    use std::sync::Barrier;
+
+    if !require_fuse() {
+        return;
+    }
+    let addrs = addresses(node_count);
+    let ids: Vec<_> = (0..node_count).map(|i| format!("node-{i}")).collect();
+    let mut nodes: Vec<_> = (0..node_count)
+        .map(|i| {
+            let root = tempfile::tempdir().unwrap();
+            if i == 0 {
+                std::fs::write(root.path().join("data"), b"").unwrap();
+            }
+            let peers: Vec<_> = (0..node_count)
+                .filter(|&peer| peer != i)
+                .map(|peer| (ids[peer].clone(), addrs[peer]))
+                .collect();
+            Node::start(&ids[i], root, addrs[i], &peers)
+        })
+        .collect();
+    // Two nodes: owner-local vs remote. Three nodes: two remote mounts.
+    let files: Vec<_> = nodes[node_count - 2..]
+        .iter()
+        .map(|node| {
+            let path = node.path().join("data");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while std::fs::metadata(&path).is_err() {
+                assert!(Instant::now() < deadline, "owner file not visible");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+        })
+        .collect();
+    let barrier = Barrier::new(2);
+    let record = |writer: usize, round: usize| format!("{writer}:{round:029}\n");
+    std::thread::scope(|scope| {
+        for (writer, mut file) in files.into_iter().enumerate() {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                // Finish every barrier round even on error so we can report
+                // a failed write instead of stranding the other writer.
+                let mut results = Vec::new();
+                for round in 0..64 {
+                    let line = record(writer, round);
+                    barrier.wait();
+                    results.push((file.write(line.as_bytes()), line.len()));
+                }
+                for (result, len) in results {
+                    assert_eq!(result.unwrap(), len, "short append");
+                }
+            });
+        }
+    });
+    for node in nodes.iter_mut().rev() {
+        node.stop();
+    }
+    let data = std::fs::read_to_string(nodes[0].path().join("data")).unwrap();
+    let mut actual: Vec<_> = data.split_inclusive('\n').map(str::to_owned).collect();
+    actual.sort();
+    let expected: Vec<_> = (0..2)
+        .flat_map(|writer| (0..64).map(move |round| record(writer, round)))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "each acknowledged record must occur exactly once"
+    );
+}
+
+#[test]
+fn blackbox_owner_and_peer_append_without_losing_records() {
+    concurrent_owner_append(2);
+}
+
+#[test]
+fn blackbox_two_peers_append_without_losing_records() {
+    concurrent_owner_append(3);
+}
+
+#[test]
+fn blackbox_remote_description_survives_owner_unlink_and_recreate() {
+    use std::os::unix::fs::FileExt;
+    if !require_fuse() {
+        return;
+    }
+    let addrs = addresses(2);
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::write(first.path().join("data"), b"original").unwrap();
+    let mut a = Node::start("a", first, addrs[0], &[("b".into(), addrs[1])]);
+    let mut b = Node::start("b", second, addrs[1], &[("a".into(), addrs[0])]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(b.path().join("data")).is_err() {
+        assert!(Instant::now() < deadline, "owner file not visible");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let fd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(b.path().join("data"))
+        .unwrap();
+    std::fs::remove_file(a.path().join("data")).unwrap();
+    std::fs::write(a.path().join("data"), b"replacement").unwrap();
+    fd.set_len(4).unwrap();
+    assert_eq!(fd.write_at(b"OLD!", 0).unwrap(), 4);
+    fd.sync_all().unwrap();
+    let mut bytes = [0; 4];
+    fd.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"OLD!");
+    drop(fd);
+    b.stop();
+    a.stop();
+    assert_eq!(
+        std::fs::read(a.path().join("data")).unwrap(),
+        b"replacement"
+    );
+}
+
 /// The whole product under one assertion: a folder is built from several
 /// remote folders, a file seeded on one node's backing directory appears in
 /// every other node's mount, and a file created through one node's mount is

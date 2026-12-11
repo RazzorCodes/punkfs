@@ -13,6 +13,10 @@ use tonic::{Request, Status};
 // because tonic can reconnect a channel after an address has changed hands.
 const TARGET: &str = "punkfs-target-node-bin";
 
+// Older owners ignore the handle field. An intentionally invalid path keeps
+// them from applying a handle request to the backing root (empty path).
+pub(crate) const HANDLE_PATH: &str = "/..";
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Target(Option<MetadataValue<Binary>>);
 
