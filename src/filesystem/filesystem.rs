@@ -36,6 +36,7 @@ pub struct Fs {
     pub(crate) store: Arc<dyn StoreApi>,
     pub(crate) context: crate::telemetry::OperationContext,
     descriptions: Arc<OpenDescriptions>,
+    shared_root: Option<Arc<std::fs::File>>,
     route_console: bool,
 }
 
@@ -45,6 +46,8 @@ pub struct MountOptions {
     pub store: Arc<dyn StoreApi>,
     /// Opt-in console diagnostics. These include file and directory names.
     pub route_console: bool,
+    /// Allow other local users through FUSE, subject to kernel DAC checks.
+    pub allow_other: bool,
 }
 
 impl MountOptions {
@@ -52,6 +55,7 @@ impl MountOptions {
         Self {
             store,
             route_console: false,
+            allow_other: false,
         }
     }
 }
@@ -62,6 +66,7 @@ impl Fs {
         Self {
             store: self.store.clone(),
             descriptions: self.descriptions.clone(),
+            shared_root: self.shared_root.clone(),
             context: crate::telemetry::OperationContext::new(),
             route_console: self.route_console,
         }
@@ -214,6 +219,7 @@ impl Fs {
     pub(crate) fn with_store(store: Box<dyn StoreApi>) -> Self {
         Fs {
             store: Arc::from(store),
+            shared_root: None,
             descriptions: Arc::default(),
             context: crate::telemetry::OperationContext::new(),
             route_console: false,
@@ -226,19 +232,54 @@ impl Fs {
         helpers::attr_for(self.store.as_ref(), inode, uid, gid)
     }
 
+    /// The merged catalog has a synthetic root. For shared mounts, let the
+    /// covered directory control access, including changes made via a backing fd.
+    pub(crate) fn mount_attr(&self, mut attr: fuser::FileAttr) -> OpResult<fuser::FileAttr> {
+        use std::os::unix::fs::MetadataExt;
+        if attr.ino == INodeNo::ROOT
+            && let Some(root) = &self.shared_root
+        {
+            let stat = root
+                .metadata()
+                .map_err(|e| OpError::Local(e.raw_os_error().unwrap_or(libc::EIO)))?;
+            attr.uid = stat.uid();
+            attr.gid = stat.gid();
+            attr.perm = (stat.mode() & 0o7777) as u16;
+        }
+        Ok(attr)
+    }
+
     /// Mount a configured store. The returned session owns the FUSE mount.
     pub fn mount(
         mountpoint: &Path,
         options: MountOptions,
     ) -> Result<fuser::BackgroundSession, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut cfg = fuser::Config::default();
+        cfg.mount_options.push(MountOption::FSName("punkfs".into()));
+        let shared_root = if options.allow_other {
+            cfg.acl = fuser::SessionACL::All;
+            cfg.mount_options.extend([
+                MountOption::DefaultPermissions,
+                MountOption::NoSuid,
+                MountOption::NoDev,
+            ]);
+            Some(Arc::new(
+                std::fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                    .open(mountpoint)?,
+            ))
+        } else {
+            None
+        };
         let fs = Self {
+            shared_root,
             store: options.store,
             descriptions: Arc::default(),
             context: crate::telemetry::OperationContext::new(),
             route_console: options.route_console,
         };
-        let mut cfg = fuser::Config::default();
-        cfg.mount_options = vec![MountOption::FSName("punkfs".into())];
         Ok(fuser::spawn_mount(fs, mountpoint, &cfg)?)
     }
 }

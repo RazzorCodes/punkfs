@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             discovery_interface: config.discovery_interface,
             discovery_timeout: config.discovery_timeout,
             route_console: config.route_console,
+            allow_other: config.allow_other,
             db_path: Some(config.db_path),
             cache_ttl: Some(config.cache_ttl),
             cache_max_entries: Some(config.cache_max_entries),
@@ -34,6 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &config.mountpoint,
         punkfs::MountOptions {
             store,
+            allow_other: config.allow_other,
             route_console: config.route_console,
         },
     )?;

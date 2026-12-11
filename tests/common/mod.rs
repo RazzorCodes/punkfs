@@ -418,6 +418,7 @@ pub fn mount_local(
         path,
         punkfs::MountOptions {
             store: store.clone(),
+            allow_other: false,
             route_console,
         },
     )?;

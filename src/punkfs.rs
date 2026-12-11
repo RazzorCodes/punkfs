@@ -39,6 +39,7 @@ pub struct NodeConfig {
     pub discovery_interface: Option<String>,
     pub discovery_timeout: Duration,
     pub route_console: bool,
+    pub allow_other: bool,
     pub db_path: Option<PathBuf>,
     pub cache_ttl: Option<Duration>,
     pub cache_max_entries: Option<usize>,
@@ -161,6 +162,7 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         MountOptions {
             store: store.clone(),
             route_console: config.route_console,
+            allow_other: config.allow_other,
         },
     )?;
     let service = PunkFsService::from_backing_with_catalog(backing, false, Some(store.clone()));

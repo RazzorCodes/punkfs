@@ -26,6 +26,7 @@ pub struct Config {
     pub cache_ttl: Duration,
     pub cache_max_entries: usize,
     pub route_console: bool,
+    pub allow_other: bool,
 }
 
 /// Combine parsed command-line overrides with a TOML file and route settings.
@@ -42,7 +43,7 @@ fn initialize(
         NodeTomlConfig::default()
     };
     let mountpoint = cli.positional.first().map(PathBuf::from).or(file.mountpoint)
-        .ok_or("usage: punkfs [--config <file.toml>] <mountpoint> <local-node-id> [--listen <address>] [--db-path <file.redb>] [<remote-node-id>=<url> ...]")?;
+        .ok_or("usage: punkfs [--config <file.toml>] <mountpoint> <local-node-id> [--listen <address>] [--db-path <file.redb>] [--allow-other] [<remote-node-id>=<url> ...]")?;
     let node_id = cli
         .positional
         .get(1)
@@ -77,6 +78,7 @@ fn initialize(
         cache_ttl: file.cache_ttl,
         cache_max_entries: file.cache_max_entries,
         route_console,
+        allow_other: cli.allow_other || file.allow_other,
     })
 }
 
@@ -95,6 +97,7 @@ pub struct NodeTomlConfig {
     pub cache_ttl: Duration,
     pub cache_max_entries: usize,
     pub route_console: Option<bool>,
+    pub allow_other: bool,
 }
 
 impl Default for NodeTomlConfig {
@@ -110,6 +113,7 @@ impl Default for NodeTomlConfig {
             cache_ttl: Duration::from_millis(DEFAULT_CACHE_TTL_MS),
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
             route_console: None,
+            allow_other: false,
         }
     }
 }
@@ -167,6 +171,11 @@ impl NodeTomlConfig {
                 return Err("cache.max_entries must be positive".into());
             }
             cfg.cache_max_entries = max_entries as usize;
+        }
+        if let Some(item) = doc.get("allow_other") {
+            cfg.allow_other = item
+                .as_bool()
+                .ok_or("config allow_other must be a boolean")?;
         }
         if let Some(item) = doc.get("route_console") {
             let value = item

@@ -8,6 +8,7 @@ use super::Config;
 #[derive(Default)]
 pub(super) struct CliOptions {
     pub config_path: Option<PathBuf>,
+    pub allow_other: bool,
     pub positional: Vec<String>,
     pub listen: Option<SocketAddr>,
     pub db_path: Option<PathBuf>,
@@ -61,6 +62,7 @@ where
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--allow-other" => cli.allow_other = true,
             "--config" => {
                 if cli.config_path.is_some() {
                     return Err("--config may only be supplied once".into());

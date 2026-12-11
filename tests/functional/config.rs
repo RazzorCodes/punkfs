@@ -101,17 +101,43 @@ fn discovery_rejects_node_ids_that_do_not_fit_in_avahi_txt() {
             discovery_interface: Some("lo".into()),
             discovery_timeout: Duration::from_secs(1),
             route_console: false,
+            allow_other: false,
             db_path: None,
             cache_ttl: None,
             cache_max_entries: None,
         })
         .unwrap_err();
         assert_eq!(
-            err.to_string().contains("at most 125 bytes for Avahi discovery"),
+            err.to_string()
+                .contains("at most 125 bytes for Avahi discovery"),
             rejected,
             "{err}"
         );
     }
+}
+
+#[test]
+fn shared_mount_is_explicit_in_cli_or_toml() {
+    assert!(
+        !parse_from(["/mnt", "node"], None, None)
+            .unwrap()
+            .allow_other
+    );
+    assert!(
+        parse_from(["--allow-other", "/mnt", "node"], None, None)
+            .unwrap()
+            .allow_other
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("punkfs.toml");
+    std::fs::write(&path, "allow_other = true").unwrap();
+    assert!(
+        parse_from(["/mnt", "node"], Some(&path), None)
+            .unwrap()
+            .allow_other
+    );
+    std::fs::write(&path, "allow_other = 'yes'").unwrap();
+    assert!(parse_from(["/mnt", "node"], Some(&path), None).is_err());
 }
 
 #[test]

@@ -12,6 +12,7 @@
 //! under test.
 
 mod heartbeat;
+mod shared_mount;
 #[path = "jackrabbit.rs"]
 mod jackrabbit_wire;
 

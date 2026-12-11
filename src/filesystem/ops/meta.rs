@@ -261,7 +261,7 @@ pub(crate) fn setattr(
         bkuptime,
         flags,
     );
-    match result {
+    match result.and_then(|attr| fs.mount_attr(attr)) {
         Ok(attr) => reply.attr(&crate::TIMEOUT, &attr),
         Err(e) => reply.error(e.errno()),
     }

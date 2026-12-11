@@ -109,7 +109,9 @@ pub(crate) fn lookup(fs: &Fs, req: &Request, parent: INodeNo, name: &OsStr, repl
         req.gid(),
         parent.0,
         name,
-    ) {
+    )
+    .and_then(|(inode, attr)| Ok((inode, fs.mount_attr(attr)?)))
+    {
         // Zero TTL so the kernel re-asks us instead of caching.
         Ok((inode, attr)) => {
             fs.log_route("lookup", inode);
@@ -137,7 +139,7 @@ pub(crate) fn getattr(
         }),
         None => getattr_decision(fs.store.as_ref(), &fs.context, req.uid(), req.gid(), ino.0),
     };
-    match result {
+    match result.and_then(|attr| fs.mount_attr(attr)) {
         Ok(attr) => {
             fs.log_route("getattr", ino.0);
             reply.attr(&TIMEOUT, &attr);
