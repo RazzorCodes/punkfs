@@ -36,11 +36,30 @@ impl Node {
         file: &str,
         level: &str,
     ) -> Self {
+        Self::start_configured(id, addr, peers, file, level, false, None)
+    }
+    fn start_configured(
+        id: &str,
+        addr: SocketAddr,
+        peers: &[(&str, SocketAddr)],
+        file: &str,
+        level: &str,
+        discovery: bool,
+        dbus: Option<&str>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join(file), id.as_bytes()).unwrap();
         let backing = File::open(root.path()).unwrap();
         let logs = tempfile::tempdir().unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_punkfs"));
+        if let Some(dbus) = dbus {
+            cmd.env("DBUS_SYSTEM_BUS_ADDRESS", dbus);
+        }
+        if discovery {
+            let config = logs.path().join("discovery.toml");
+            fs::write(&config, "discovery_interface = \"lo\"\n").unwrap();
+            cmd.arg("--config").arg(config);
+        }
         cmd.arg(root.path())
             .arg(id)
             .arg("--listen")
@@ -172,6 +191,116 @@ impl Drop for Node {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+#[test]
+fn manual_address_is_matched_by_the_peers_advertised_id() {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+    if !require_fuse() {
+        return;
+    }
+    let addrs = addresses(2);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut b = Node::start(&id, addrs[1], &[], "remote-file");
+    let mut a = Node::start(
+        "manual-test",
+        addrs[0],
+        &[("outdated-id", addrs[1])],
+        "local-file",
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if fs::read(a.path().join("remote-file")).ok().as_deref() == Some(id.as_bytes()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "manual peer was not matched by advertised ID"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read(b.path().join("local-file")).unwrap(), b"manual-test");
+    assert!(a.stop().success());
+    assert!(b.stop().success());
+    let db = redb::Database::open(a.logs.path().join("catalog.redb")).unwrap();
+    let read = db.begin_read().unwrap();
+    let peers = read
+        .open_table(TableDefinition::<&str, u8>::new("peer_ids"))
+        .unwrap();
+    assert!(peers.get(id.as_str()).unwrap().is_some());
+    assert!(peers.get("outdated-id").unwrap().is_none());
+}
+
+#[test]
+fn avahi_enrolls_two_nodes_without_static_peers() {
+    if !require_fuse() {
+        return;
+    }
+    if !Command::new("avahi-browse")
+        .args(["-t", "_punkfs._tcp"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: Avahi browse or daemon unavailable");
+        return;
+    }
+    let ids = [
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    ];
+    let addrs = addresses(2);
+    let a = Node::start_configured(&ids[0], addrs[0], &[], "a-file", "info", true, None);
+    let b = Node::start_configured(&ids[1], addrs[1], &[], "b-file", "info", true, None);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if fs::read(a.path().join("b-file")).ok().as_deref() == Some(ids[1].as_bytes())
+            && fs::read(b.path().join("a-file")).ok().as_deref() == Some(ids[0].as_bytes())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nodes did not enroll through Avahi"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn shutdown_does_not_wait_for_a_stalled_system_bus() {
+    use std::os::unix::net::UnixListener;
+    if !require_fuse() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("bus");
+    let bus = UnixListener::bind(&socket).unwrap();
+    bus.set_nonblocking(true).unwrap();
+    let mut node = Node::start_configured(
+        "stalled-discovery",
+        addresses(1)[0],
+        &[],
+        "local",
+        "info",
+        true,
+        Some(&format!("unix:path={}", socket.display())),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let _stalled_connection = loop {
+        match bus.accept() {
+            Ok((connection, _)) => break connection,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "discovery never dialed D-Bus");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("accepting D-Bus connection: {err}"),
+        }
+    };
+    let started = Instant::now();
+    assert!(node.stop().success());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[test]

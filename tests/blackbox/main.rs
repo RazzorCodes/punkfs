@@ -62,8 +62,24 @@ impl Node {
         peers: &[(String, SocketAddr)],
         cache: Option<(u64, usize)>,
     ) -> Self {
+        Self::start_configured(id, root, addr, peers, cache, false)
+    }
+
+    fn start_configured(
+        id: &str,
+        root: tempfile::TempDir,
+        addr: SocketAddr,
+        peers: &[(String, SocketAddr)],
+        cache: Option<(u64, usize)>,
+        discovery: bool,
+    ) -> Self {
         let logs = tempfile::tempdir().expect("separate log directory");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_punkfs"));
+        if discovery {
+            let cfg = logs.path().join("discovery.toml");
+            std::fs::write(&cfg, "discovery_interface = \"lo\"\n").unwrap();
+            cmd.arg("--config").arg(cfg);
+        }
         if let Some((ttl_ms, max_entries)) = cache {
             let cfg = logs.path().join("cache.toml");
             std::fs::write(
@@ -556,6 +572,383 @@ fn blackbox_changes_on_one_node_are_visible_in_all_others() {
 
     for node in nodes.iter_mut() {
         node.stop();
+    }
+}
+
+#[test]
+fn blackbox_reused_peer_address_cannot_serve_the_old_owners_file() {
+    use std::os::unix::fs::FileExt;
+    if !require_fuse() {
+        return;
+    }
+    let addrs = addresses(2);
+    let owner_root = tempfile::tempdir().unwrap();
+    std::fs::write(owner_root.path().join("owner-file"), b"original").unwrap();
+    let mut owner = Node::start("owner", owner_root, addrs[1], &[]);
+    let observer = Node::start(
+        "observer",
+        tempfile::tempdir().unwrap(),
+        addrs[0],
+        &[("owner".into(), addrs[1])],
+    );
+    let path = observer.path().join("owner-file");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    let handle = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    owner.stop();
+
+    let replacement_root = tempfile::tempdir().unwrap();
+    std::fs::write(replacement_root.path().join("owner-file"), b"replacement").unwrap();
+    let replacement = Node::start("different-owner", replacement_root, addrs[1], &[]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(std::fs::read(&path).is_err(), "served the wrong owner's file");
+        assert!(
+            handle.write_at(b"wrong", 0).is_err(),
+            "wrote to the wrong owner"
+        );
+        // Force a request after reconnect, rather than passing while the old channel is down.
+        let log = std::fs::read_to_string(replacement._logs.path().join("node.jsonl"))
+            .unwrap_or_default();
+        if log.contains("\"operation\":\"route\"") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "request never reached the new listener"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        std::fs::read(replacement.path().join("owner-file")).unwrap(),
+        b"replacement"
+    );
+}
+
+/// Discovery enrolls new peers, deduplicates manual peers, and follows a moved owner.
+#[test]
+fn blackbox_avahi_enrollment_and_changed_address() {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+    if !require_fuse() {
+        return;
+    }
+    if !Command::new("avahi-browse")
+        .args(["-t", "_punkfs._tcp"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: Avahi browse or daemon unavailable");
+        return;
+    }
+    let prefix = uuid::Uuid::new_v4().to_string();
+    let ids: Vec<_> = (0..3).map(|i| format!("{prefix}-{i}")).collect();
+    let mut addrs = addresses(4);
+    addrs[3].set_ip("127.0.0.2".parse().unwrap());
+    let roots: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    for (i, root) in roots.iter().enumerate() {
+        std::fs::write(root.path().join(format!("seed-{i}")), format!("data-{i}")).unwrap();
+    }
+    let mut roots = roots.into_iter();
+    let mut nodes = vec![
+        Node::start_configured(
+            &ids[0],
+            roots.next().unwrap(),
+            addrs[0],
+            &[(ids[1].clone(), addrs[1])],
+            None,
+            true,
+        ),
+        Node::start_configured(&ids[1], roots.next().unwrap(), addrs[1], &[], None, true),
+        Node::start_configured(&ids[2], roots.next().unwrap(), addrs[2], &[], None, true),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if nodes.iter().all(|node| {
+            (0..3).all(|i| {
+                std::fs::read(node.path().join(format!("seed-{i}")))
+                    .ok()
+                    .as_deref()
+                    == Some(format!("data-{i}").as_bytes())
+            })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Avahi peers did not become readable"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    nodes[2].stop();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = std::fs::read_to_string(nodes[0]._logs.path().join("node.jsonl"))
+            .unwrap_or_default();
+        if log.lines().any(|line| {
+            line.contains("peer advertisement withdrawn") && line.contains(&ids[2])
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stale discovery route was not withdrawn"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(std::fs::read(nodes[0].path().join("seed-2")).is_err());
+    assert!(std::fs::read_dir(nodes[0].path())
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == "seed-2"));
+    std::fs::write(nodes[2].path().join("after-restart"), b"new owner file").unwrap();
+
+    // Restart a survivor with its existing DB while the owner is offline.
+    // Its short reporting window must not prevent a later discovery.
+    nodes[0].stop();
+    let config = nodes[0]._logs.path().join("discovery.toml");
+    std::fs::write(
+        &config,
+        "discovery_interface = \"lo\"\ndiscovery_timeout_secs = 1\n",
+    )
+    .unwrap();
+    let restart_log = nodes[0]._logs.path().join("restart-survivor.jsonl");
+    let mut survivor = Command::new(env!("CARGO_BIN_EXE_punkfs"));
+    survivor
+        .arg("--config")
+        .arg(config)
+        .arg(nodes[0].path())
+        .arg(&ids[0])
+        .arg("--listen")
+        .arg(addrs[0].to_string())
+        .arg("--db-path")
+        .arg(nodes[0]._logs.path().join("catalog.redb"))
+        .arg(format!("{}={}", ids[1], url(addrs[1])))
+        .env("PUNKFS_LOG_DESTINATION", "file")
+        .env("PUNKFS_LOG_FILE", &restart_log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    nodes[0].child = survivor.spawn().unwrap();
+    nodes[0].wait_ready();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let log = std::fs::read_to_string(&restart_log).unwrap_or_default();
+        if log
+            .lines()
+            .any(|line| line.contains("known peer not found yet") && line.contains(&ids[2]))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "offline DB peer was not reported"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_punkfs"));
+    cmd.arg("--config")
+        .arg(nodes[2]._logs.path().join("discovery.toml"))
+        .arg(nodes[2].path())
+        .arg(&ids[2])
+        .arg("--listen")
+        .arg(addrs[3].to_string())
+        .arg("--db-path")
+        .arg(nodes[2]._logs.path().join("catalog.redb"))
+        .env("PUNKFS_LOG_DESTINATION", "file")
+        .env(
+            "PUNKFS_LOG_FILE",
+            nodes[2]._logs.path().join("restart.jsonl"),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    nodes[2].child = cmd.spawn().unwrap();
+    nodes[2].wait_ready();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if nodes[..2].iter().all(|node| {
+            std::fs::read(node.path().join("seed-2")).ok().as_deref() == Some(b"data-2")
+                && std::fs::read(node.path().join("after-restart"))
+                    .ok()
+                    .as_deref()
+                    == Some(b"new owner file")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "owner did not rejoin at its new address"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = std::fs::read_to_string(&restart_log).unwrap();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("peer found") && line.contains(&ids[2])),
+        "late find was not logged"
+    );
+    for node in &mut nodes {
+        node.stop();
+    }
+    let db = redb::Database::open(nodes[0]._logs.path().join("catalog.redb")).unwrap();
+    let read = db.begin_read().unwrap();
+    let peers = read
+        .open_table(TableDefinition::<&str, u8>::new("peer_ids"))
+        .unwrap();
+    for id in &ids[1..] {
+        assert!(peers.get(id.as_str()).unwrap().is_some());
+    }
+    assert_eq!(
+        peers.iter().unwrap().count(),
+        2,
+        "peer table should contain IDs only"
+    );
+}
+
+/// Three static peers keep an offline owner's files and recover when it returns.
+#[test]
+fn blackbox_three_nodes_owner_offline_and_rejoins() {
+    use std::os::unix::fs::FileExt;
+
+    if !require_fuse() {
+        return;
+    }
+    let addrs = addresses(3);
+    let ids = ["a".to_string(), "b".to_string(), "c".to_string()];
+    let roots: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    for (i, root) in roots.iter().enumerate() {
+        std::fs::write(root.path().join(format!("file-{i}")), b"original").unwrap();
+    }
+    let mut nodes: Vec<_> = roots
+        .into_iter()
+        .enumerate()
+        .map(|(i, root)| Node::start(&ids[i], root, addrs[i], &peers(i, 3, &ids, &addrs)))
+        .collect();
+
+    let mut handles = Vec::new();
+    for node in &nodes[1..] {
+        let path = node.path().join("file-0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(&path).ok().as_deref() != Some(b"original") {
+            assert!(
+                Instant::now() < deadline,
+                "owner file never became readable"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        handles.push(std::fs::OpenOptions::new().write(true).open(path).unwrap());
+    }
+
+    nodes[0].stop();
+    for (i, node) in nodes.iter().enumerate().skip(1) {
+        let names: Vec<_> = std::fs::read_dir(node.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            names.iter().any(|name| name == "file-0"),
+            "offline name disappeared"
+        );
+        assert!(std::fs::read(node.path().join("file-0")).is_err());
+        assert!(handles[i - 1].write_at(b"wrong", 0).is_err());
+        let own = node.path().join(format!("file-{i}"));
+        assert_eq!(std::fs::read(&own).unwrap(), b"original");
+        let file = std::fs::OpenOptions::new().write(true).open(&own).unwrap();
+        file.write_at(b"survivor", 0).unwrap();
+        assert_eq!(std::fs::read(own).unwrap(), b"survivor");
+    }
+    drop(handles);
+
+    // The offline owner gains a file directly on its uncovered backing while
+    // a survivor creates the same name in the merged namespace.
+    std::fs::write(nodes[0].path().join("collision.txt"), b"offline owner").unwrap();
+    std::fs::write(nodes[1].path().join("collision.txt"), b"incumbent").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(nodes[2].path().join("collision.txt"))
+        .ok()
+        .as_deref()
+        != Some(b"incumbent")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "survivor's file never became visible"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_punkfs"));
+    cmd.arg(nodes[0].path())
+        .arg(&ids[0])
+        .arg("--listen")
+        .arg(addrs[0].to_string())
+        .arg("--db-path")
+        .arg(nodes[0]._logs.path().join("catalog.redb"))
+        .env("PUNKFS_LOG_DESTINATION", "file")
+        .env(
+            "PUNKFS_LOG_FILE",
+            nodes[0]._logs.path().join("restart.jsonl"),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (id, addr) in peers(0, 3, &ids, &addrs) {
+        cmd.arg(format!("{id}={}", url(addr)));
+    }
+    nodes[0].child = cmd.spawn().expect("restart owner");
+    nodes[0].wait_ready();
+    for node in &nodes[1..] {
+        let path = node.path().join("file-0");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(&path).ok().as_deref() != Some(b"original") {
+            assert!(Instant::now() < deadline, "owner file did not recover");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // The existing survivor file keeps its name; the joining owner's file
+    // must be renamed on its backing to the first free suffix.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reconciled = nodes.iter().all(|node| {
+            std::fs::read(node.path().join("collision.txt"))
+                .ok()
+                .as_deref()
+                == Some(b"incumbent")
+                && std::fs::read(node.path().join("collision_2.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some(b"offline owner")
+        });
+        if reconciled {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rejoining owner collision was not reconciled to collision.txt and collision_2.txt"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    for node in &mut nodes {
+        node.stop();
+    }
+    assert_eq!(
+        std::fs::read(nodes[0].path().join("collision_2.txt")).unwrap(),
+        b"offline owner"
+    );
+    assert_eq!(
+        std::fs::read(nodes[1].path().join("collision.txt")).unwrap(),
+        b"incumbent"
+    );
+    assert_eq!(
+        std::fs::read(nodes[0].path().join("file-0")).unwrap(),
+        b"original"
+    );
+    for (i, node) in nodes.iter().enumerate().skip(1) {
+        assert_eq!(
+            std::fs::read(node.path().join(format!("file-{i}"))).unwrap(),
+            b"survivor"
+        );
+        assert!(
+            !node.path().join("file-0").exists(),
+            "offline write was rerouted"
+        );
     }
 }
 

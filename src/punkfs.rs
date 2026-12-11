@@ -3,6 +3,7 @@ pub mod config;
 pub mod core;
 pub mod db;
 mod filesystem;
+mod fleet;
 pub use core::store;
 #[path = "api/grpc/mod.rs"]
 pub mod grpc;
@@ -29,7 +30,6 @@ use crate::core::backing::Backing;
 use crate::grpc::peer;
 use crate::grpc::service::PunkFsService;
 use crate::punk_fs::peer_metadata_server::PeerMetadataServer;
-use crate::punk_fs::punk_fs_server::PunkFsServer;
 use crate::telemetry::{Event, Severity};
 
 /// Configuration for one mounted and served backing directory.
@@ -38,6 +38,8 @@ pub struct NodeConfig {
     pub node_id: String,
     pub listen: SocketAddr,
     pub peers: Vec<(String, String)>,
+    pub discovery_interface: Option<String>,
+    pub discovery_timeout: Duration,
     pub route_console: bool,
     pub db_path: Option<PathBuf>,
     pub cache_ttl: Option<Duration>,
@@ -70,6 +72,13 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     if config.node_id.is_empty() {
         return Err("node id must not be empty".into());
     }
+    // A loopback-only listener is not reachable from the LAN. An explicit
+    // interface can still enable local discovery.
+    let discover = !config.listen.ip().is_loopback() || config.discovery_interface.is_some();
+    let limit = fleet::enrollment::MAX_NODE_ID_BYTES;
+    if discover && config.node_id.len() > limit {
+        return Err(format!("node ID must be at most {limit} bytes for Avahi discovery").into());
+    }
     let mut ids = HashSet::new();
     for (id, url) in &config.peers {
         if id.is_empty() || url.is_empty() || id == &config.node_id || !ids.insert(id) {
@@ -90,13 +99,20 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         .build()?;
     let (publisher, publications) = peer::publisher(backing.clone());
     let store = Arc::new(Store::new_with_backing(
-        &config.peers,
+        &[],
         backing.clone(),
         config.db_path.as_deref(),
         config.cache_ttl,
         config.cache_max_entries,
     )?);
+    for (id, url) in &config.peers {
+        store
+            .set_peer(id, url)
+            .map_err(std::io::Error::other)?;
+    }
     store.set_local_publisher(publisher);
+    let known_peers = store.peer_ids()?;
+    fleet::enrollment::searching(&known_peers);
 
     // Scan before exposing the FUSE mount so lookup cannot race the snapshot.
     let scan_ctx = telemetry::OperationContext::new();
@@ -124,26 +140,51 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     )?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let control = peer::Control::new(backing.clone(), store.clone(), &config.peers);
-    peer::start(
+    let peers: fleet::enrollment::Peers = Arc::new(std::sync::RwLock::new(
+        config.peers.iter().cloned().collect(),
+    ));
+    let found: fleet::enrollment::Found = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let control = peer::Control::new(backing.clone(), store.clone(), &config.peers)
+        .allow_enrollment(peers.clone(), found.clone());
+    let add = peer::start(
         &runtime,
         backing.clone(),
         store.clone(),
-        config.peers.clone(),
+        peers.clone(),
+        found.clone(),
+        known_peers.iter().cloned().collect(),
+        actual_addr,
         publications,
     );
+    for (id, url) in &config.peers {
+        let _ = add.send((id.clone(), url.clone(), true));
+    }
     let service = PunkFsService::from_backing_with_catalog(backing, false, Some(store.clone()));
     let mut server = runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         Server::builder()
             .concurrency_limit_per_connection(32)
-            .add_service(PunkFsServer::from_arc(service))
+            .add_service(service.grpc())
             .add_service(PeerMetadataServer::new(control))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = shutdown_rx.await;
             })
             .await
             .map_err(std::io::Error::other)
+    });
+    let discovery = discover.then(|| {
+        fleet::enrollment::start(
+            config.node_id.clone(),
+            actual_addr,
+            config.discovery_interface.clone(),
+            config.discovery_timeout,
+            store.clone(),
+            peers,
+            config.peers.iter().cloned().collect(),
+            found,
+            known_peers,
+            add,
+        )
     });
     lifecycle(Severity::Info, "node started", &config.node_id);
     println!(
@@ -179,6 +220,9 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         "node stopping",
         &config.node_id,
     );
+    if let Some(discovery) = &discovery {
+        discovery.stop();
+    }
     let _ = shutdown_tx.send(());
     // Keep the runtime alive while FUSE and the server drain.
     let (unmount_tx, unmount_rx) = std::sync::mpsc::sync_channel(1);
@@ -189,6 +233,7 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| std::io::Error::other("FUSE unmount did not finish within 5 seconds"))
         .and_then(|result| result);
+    drop(discovery);
     let server_result =
         if server_observed {
             None

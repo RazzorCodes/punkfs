@@ -13,10 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::core::types::{Availability, FsEntry};
 use crate::core::types::{Access, FileAttrData, FileTimes, FsEntryKind, Stat};
+use crate::core::types::{Availability, FsEntry};
 
 const ENTRIES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
+const PEERS_TABLE: TableDefinition<&str, u8> = TableDefinition::new("peer_ids");
 const PATH_TO_INODE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("path_to_inode");
 const INODE_TO_PATH_TABLE: TableDefinition<u64, &str> = TableDefinition::new("inode_to_path");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -272,6 +273,7 @@ impl PersistentDb {
         let write_txn = db.begin_write()?;
         {
             let _ = write_txn.open_table(ENTRIES_TABLE)?;
+            let _ = write_txn.open_table(PEERS_TABLE)?;
             let _ = write_txn.open_table(PATH_TO_INODE_TABLE)?;
             let _ = write_txn.open_table(INODE_TO_PATH_TABLE)?;
             let mut meta = write_txn.open_table(META_TABLE)?;
@@ -282,6 +284,25 @@ impl PersistentDb {
         }
         write_txn.commit()?;
         Ok(Self { db })
+    }
+
+    pub(crate) fn peer_ids(&self) -> Result<Vec<String>, redb::Error> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(PEERS_TABLE)?;
+        let mut ids = Vec::new();
+        for row in table.iter()? {
+            ids.push(row?.0.value().to_owned());
+        }
+        Ok(ids)
+    }
+
+    pub(crate) fn remember_peer(&self, id: &str) -> Result<(), redb::Error> {
+        let txn = self.db.begin_write()?;
+        {
+            txn.open_table(PEERS_TABLE)?.insert(id, 1)?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     pub(crate) fn get_row(&self, path: &str) -> Result<Option<CatalogRow>, redb::Error> {

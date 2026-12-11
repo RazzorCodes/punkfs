@@ -55,6 +55,38 @@ fn functional_unresponsive_peers_do_not_block_a_healthy_listing() {
     );
 }
 
+#[test]
+fn functional_backing_rejects_writes_for_a_different_owner() {
+    use punkfs::punk_fs::WriteFileRequest;
+    use punkfs::punk_fs::punk_fs_client::PunkFsClient;
+    use tonic::metadata::MetadataValue;
+
+    let server = TestServer::empty();
+    server.seed("file", b"original");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut client = PunkFsClient::connect(server.url.clone()).await.unwrap();
+        let path = server.root.path().join("file");
+        let write = WriteFileRequest {
+            path: "/file".into(),
+            offset: 0,
+            data: b"changed!".to_vec(),
+        };
+        let mut req = tonic::Request::new(write.clone());
+        req.metadata_mut().insert_bin(
+            "punkfs-target-node-bin",
+            MetadataValue::from_bytes(b"different-owner"),
+        );
+        assert_eq!(
+            client.write_file(req).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        client.write_file(write).await.unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"changed!");
+    });
+}
+
 /// The backing service exposes link metadata but never follows a link into
 /// another directory when servicing content operations.
 #[test]

@@ -1,20 +1,23 @@
 //! Startup inventory exchange and best-effort publication of new files and symlinks.
 //!
-//! Inventories only add known contributions; they are never deletion scans.
-//! Connections are statically configured and are not authenticated.
+//! Complete inventories reconcile one owner's catalog. Peers may be configured
+//! or discovered; the node ID is a routing check, not authentication.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
 use tokio::sync::mpsc;
-use tonic::transport::Endpoint;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 
 use crate::core::backing::Backing;
-use crate::grpc::service::to_proto_attr;
+use crate::fleet::enrollment::{Found, Peers};
+use crate::grpc::{Target, check_target, service::to_proto_attr};
 use crate::punk_fs::peer_metadata_client::PeerMetadataClient;
 use crate::punk_fs::peer_metadata_server::PeerMetadata;
 use crate::punk_fs::{
@@ -324,10 +327,14 @@ pub(crate) fn publisher(backing: Arc<Backing>) -> (Publisher, mpsc::Receiver<Pub
     (Publisher { backing, tx }, rx)
 }
 
+/// Candidate ID, endpoint, and whether it is from static configuration.
+pub(crate) type AddPeer = mpsc::UnboundedSender<(String, String, bool)>;
+
 pub(crate) struct Control {
     backing: Arc<Backing>,
     store: Arc<Store>,
     peers: HashSet<String>,
+    enrollment: Option<(Peers, Found)>,
 }
 impl Control {
     pub(crate) fn new(
@@ -339,10 +346,19 @@ impl Control {
             backing,
             store,
             peers: peers.iter().map(|(id, _)| id.clone()).collect(),
+            enrollment: None,
         }
     }
-    fn check(&self, peer: &str) -> Result<(), Status> {
-        if !self.peers.contains(peer) {
+    pub(crate) fn allow_enrollment(mut self, candidates: Peers, found: Found) -> Self {
+        self.enrollment = Some((candidates, found));
+        self
+    }
+    fn check<T>(&self, request: &Request<T>, peer: &str) -> Result<(), Status> {
+        check_target(request, self.backing.node_id())?;
+        if peer.is_empty() || peer == self.backing.node_id() {
+            return Err(Status::invalid_argument("invalid peer ID"));
+        }
+        if self.enrollment.is_none() && !self.peers.contains(peer) {
             return Err(Status::permission_denied("peer is not configured"));
         }
         Ok(())
@@ -356,9 +372,9 @@ impl PeerMetadata for Control {
         request: Request<HandshakeRequest>,
     ) -> Result<Response<HandshakeResponse>, Status> {
         let ctx = OperationContext::from_request(&request)?;
-        let req = request.into_inner();
+        let req = request.get_ref();
         if let Err(err) = self
-            .check(&req.node_id)
+            .check(&request, &req.node_id)
             .and_then(|_| validate(&req.entries, false))
         {
             log(
@@ -372,6 +388,25 @@ impl PeerMetadata for Control {
             );
             return Err(err);
         }
+        let return_url = if req.listen_addr.is_empty() {
+            None
+        } else {
+            let mut addr: SocketAddr = req
+                .listen_addr
+                .parse()
+                .map_err(|_| Status::invalid_argument("invalid return address"))?;
+            if addr.port() == 0 {
+                return Err(Status::invalid_argument("invalid return port"));
+            }
+            if addr.ip().is_unspecified() {
+                let remote = request
+                    .remote_addr()
+                    .ok_or_else(|| Status::invalid_argument("missing TCP source address"))?;
+                addr.set_ip(remote.ip().to_canonical());
+            }
+            Some(format!("http://{addr}"))
+        };
+        let req = request.into_inner();
         let backing = self.backing.clone();
         let scan_context = ctx.clone();
         let snapshot =
@@ -394,16 +429,38 @@ impl PeerMetadata for Control {
                 return Err(err);
             }
         };
-        let count = apply(&self.store, &ctx, &req.node_id, req.entries, true)?;
-        log(
-            &ctx,
-            Severity::Info,
-            "handshake",
-            "peer inventory accepted",
-            self.backing.node_id(),
-            Some(&req.node_id),
-            Some(count),
-        );
+        // Do not expose the caller's files without a way to reach their owner.
+        // Discovered peers establish their routes through their own outbound
+        // handshakes; a one-sided static dial instead supplies a return address.
+        let _candidates = self
+            .enrollment
+            .as_ref()
+            .map(|(peers, _)| peers.write().unwrap());
+        if !self.store.has_peer(&req.node_id)
+            && let Some(url) = return_url
+        {
+            self.store
+                .set_peer(&req.node_id, &url)
+                .map_err(|_| Status::invalid_argument("invalid return endpoint"))?;
+        }
+        if self.store.has_peer(&req.node_id) {
+            let count = apply(&self.store, &ctx, &req.node_id, req.entries, true)?;
+            self.store
+                .remember_peer(&req.node_id)
+                .map_err(|_| Status::internal("peer persistence failed"))?;
+            if let Some((_, found)) = &self.enrollment {
+                crate::fleet::enrollment::found(found, &req.node_id);
+            }
+            log(
+                &ctx,
+                Severity::Info,
+                "handshake",
+                "peer inventory accepted",
+                self.backing.node_id(),
+                Some(&req.node_id),
+                Some(count),
+            );
+        }
         Ok(ctx.response(HandshakeResponse {
             node_id: self.backing.node_id().into(),
             entries: snapshot,
@@ -414,9 +471,9 @@ impl PeerMetadata for Control {
         request: Request<PublishCreateRequest>,
     ) -> Result<Response<PublishCreateResponse>, Status> {
         let ctx = OperationContext::from_request(&request)?;
-        let req = request.into_inner();
+        let req = request.get_ref();
         if let Err(err) = self
-            .check(&req.node_id)
+            .check(&request, &req.node_id)
             .and_then(|_| validate(&req.entries, true))
         {
             log(
@@ -429,6 +486,23 @@ impl PeerMetadata for Control {
                 None,
             );
             return Err(err);
+        }
+        let req = request.into_inner();
+        let _candidates = self
+            .enrollment
+            .as_ref()
+            .map(|(peers, _)| peers.read().unwrap());
+        if !self.store.has_peer(&req.node_id) {
+            log(
+                &ctx,
+                Severity::Debug,
+                "publish_create",
+                "peer route not established",
+                self.backing.node_id(),
+                Some(&req.node_id),
+                None,
+            );
+            return Err(Status::failed_precondition("peer route not established"));
         }
         let count = apply(&self.store, &ctx, &req.node_id, req.entries, false)?;
         log(
@@ -446,12 +520,13 @@ impl PeerMetadata for Control {
 
 fn client(
     url: &str,
-) -> Result<PeerMetadataClient<tonic::transport::Channel>, tonic::transport::Error> {
+    peer: &str,
+) -> Result<PeerMetadataClient<InterceptedService<Channel, Target>>, tonic::transport::Error> {
     let channel = Endpoint::from_shared(url.to_owned())?
         .connect_timeout(RPC_TIMEOUT)
         .timeout(RPC_TIMEOUT)
         .connect_lazy();
-    Ok(PeerMetadataClient::new(channel))
+    Ok(PeerMetadataClient::with_interceptor(channel, Target::new(peer)))
 }
 
 /// Start one retrying initial handshake per peer and the creation publisher.
@@ -459,87 +534,137 @@ pub(crate) fn start(
     runtime: &tokio::runtime::Runtime,
     backing: Arc<Backing>,
     store: Arc<Store>,
-    peers: Vec<(String, String)>,
+    peers: Peers,
+    found: Found,
+    known: HashSet<String>,
+    listen: SocketAddr,
     mut rx: mpsc::Receiver<Publication>,
-) {
-    for (peer, url) in peers.clone() {
-        let backing = backing.clone();
-        let store = store.clone();
-        runtime.spawn(async move {
-            let mut delay = Duration::from_millis(250);
-            let mut first = true;
-            let ctx = OperationContext::new();
-            loop {
-                let scan = backing.clone();
-                let scan_context = ctx.clone();
-                let result = async {
-                    let endpoint = Endpoint::from_shared(url.clone())
-                        .map_err(|_| Status::invalid_argument("invalid endpoint"))?
-                        .connect_timeout(RPC_TIMEOUT)
-                        .timeout(RPC_TIMEOUT);
-                    let channel = endpoint
-                        .connect()
-                        .await
-                        .map_err(|_| Status::unavailable("peer unavailable"))?;
-                    let mut client = PeerMetadataClient::new(channel);
-                    let entries =
-                        tokio::task::spawn_blocking(move || inventory(&scan, &scan_context, true))
-                            .await
-                            .map_err(|_| Status::internal("inventory worker failed"))?
-                            .map_err(|_| Status::unavailable("inventory unavailable"))?;
-                    let response = client
-                        .handshake(ctx.request(HandshakeRequest {
-                            node_id: backing.node_id().into(),
-                            entries,
-                        }))
-                        .await?
-                        .into_inner();
-                    if response.node_id != peer {
-                        return Err(Status::failed_precondition("peer identity mismatch"));
-                    }
-                    validate(&response.entries, false)?;
-                    apply(&store, &ctx, &peer, response.entries, true)
-                }
-                .await;
-                match result {
-                    Ok(count) => {
-                        log(
-                            &ctx,
-                            Severity::Info,
-                            "handshake",
-                            "peer handshake completed",
-                            backing.node_id(),
-                            Some(&peer),
-                            Some(count),
-                        );
+) -> AddPeer {
+    let (add_tx, mut add_rx) = mpsc::unbounded_channel::<(String, String, bool)>();
+    let task_backing = backing.clone();
+    let task_store = store.clone();
+    runtime.spawn(async move {
+        while let Some((peer, url, manual)) = add_rx.recv().await {
+            let allow_alias = manual && !known.contains(&peer);
+            let backing = task_backing.clone();
+            let store = task_store.clone();
+            let peers = peers.clone();
+            let found = found.clone();
+            tokio::spawn(async move {
+                let mut delay = Duration::from_millis(250);
+                let mut first = true;
+                let ctx = OperationContext::new();
+                loop {
+                    if peers.read().unwrap().get(&peer) != Some(&url) {
                         break;
                     }
-                    Err(_) => {
-                        log(
-                            &ctx,
-                            if first {
-                                Severity::Warning
-                            } else {
-                                Severity::Debug
-                            },
-                            "handshake",
-                            "peer handshake failed; retrying",
-                            backing.node_id(),
-                            Some(&peer),
-                            None,
-                        );
-                        first = false;
+                    let scan = backing.clone();
+                    let scan_context = ctx.clone();
+                    let result = async {
+                        let endpoint = Endpoint::from_shared(url.clone())
+                            .map_err(|_| Status::invalid_argument("invalid endpoint"))?
+                            .connect_timeout(RPC_TIMEOUT)
+                            .timeout(RPC_TIMEOUT);
+                        let channel = endpoint
+                            .connect()
+                            .await
+                            .map_err(|_| Status::unavailable("peer unavailable"))?;
+                        let target = if allow_alias && !found.lock().unwrap().contains(&peer) {
+                            Target::default()
+                        } else {
+                            Target::new(&peer)
+                        };
+                        let mut client = PeerMetadataClient::with_interceptor(channel, target);
+                        let entries = tokio::task::spawn_blocking(move || {
+                            inventory(&scan, &scan_context, true)
+                        })
+                        .await
+                        .map_err(|_| Status::internal("inventory worker failed"))?
+                        .map_err(|_| Status::unavailable("inventory unavailable"))?;
+                        let listen_addr = if manual { listen.to_string() } else { String::new() };
+                        let response = client
+                            .handshake(ctx.request(HandshakeRequest {
+                                node_id: backing.node_id().into(),
+                                entries,
+                                listen_addr,
+                            }))
+                            .await?
+                            .into_inner();
+                        if response.node_id.is_empty() || response.node_id == backing.node_id() {
+                            return Err(Status::failed_precondition("invalid peer identity"));
+                        }
+                        validate(&response.entries, false)?;
+                        let actual = response.node_id;
+                        let mut registry = peers.write().unwrap();
+                        if registry.get(&peer) != Some(&url) {
+                            return Err(Status::cancelled("peer endpoint changed"));
+                        }
+                        if actual != peer {
+                            if !allow_alias || found.lock().unwrap().contains(&peer) {
+                                return Err(Status::failed_precondition("peer ID changed"));
+                            }
+                            if registry.get(&actual).is_some_and(|current| current != &url) {
+                                return Err(Status::failed_precondition(
+                                    "peer already has another endpoint",
+                                ));
+                            }
+                        }
+                        store
+                            .set_peer(&actual, &url)
+                            .map_err(|_| Status::internal("invalid peer endpoint"))?;
+                        let count = apply(&store, &ctx, &actual, response.entries, true)?;
+                        store
+                            .remember_peer(&actual)
+                            .map_err(|_| Status::internal("peer persistence failed"))?;
+                        if actual != peer {
+                            registry.remove(&peer);
+                            registry.insert(actual.clone(), url.clone());
+                            store.remove_peer(&peer);
+                        }
+                        crate::fleet::enrollment::found(&found, &actual);
+                        Ok::<_, Status>((actual, count))
                     }
+                    .await;
+                    match result {
+                        Ok((actual, count)) => {
+                            log(
+                                &ctx,
+                                Severity::Info,
+                                "handshake",
+                                "peer handshake completed",
+                                backing.node_id(),
+                                Some(&actual),
+                                Some(count),
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            log(
+                                &ctx,
+                                if first {
+                                    Severity::Warning
+                                } else {
+                                    Severity::Debug
+                                },
+                                "handshake",
+                                "peer handshake failed; retrying",
+                                backing.node_id(),
+                                Some(&peer),
+                                None,
+                            );
+                            first = false;
+                        }
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(10));
                 }
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(10));
-            }
-        });
-    }
+            });
+        }
+    });
     runtime.spawn(async move {
         while let Some(publication) = rx.recv().await {
             let mut tasks = tokio::task::JoinSet::new();
-            for (peer, url) in peers.clone() {
+            for (peer, url) in store.peer_routes() {
                 let ctx = publication.ctx.clone();
                 let entries = publication.entries.clone();
                 let node = backing.node_id().to_owned();
@@ -548,7 +673,7 @@ pub(crate) fn start(
                     for attempt in 0..3 {
                         result = async {
                             validate(&entries, true)?;
-                            let mut client = client(&url)
+                            let mut client = client(&url, &peer)
                                 .map_err(|_| Status::unavailable("invalid endpoint"))?;
                             client
                                 .publish_create(ctx.request(PublishCreateRequest {
@@ -601,6 +726,7 @@ pub(crate) fn start(
             while tasks.join_next().await.is_some() {}
         }
     });
+    add_tx
 }
 
 #[cfg(test)]
@@ -648,6 +774,7 @@ mod tests {
                 .handshake(Request::new(HandshakeRequest {
                     node_id: "peer".into(),
                     entries: vec![file("/good"), file("/../escape")],
+                    listen_addr: String::new(),
                 }))
                 .await
                 .unwrap_err();

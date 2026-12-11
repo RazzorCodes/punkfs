@@ -73,6 +73,8 @@ message PublishedEntry {
 message HandshakeRequest {
   string node_id = 1;
   repeated PublishedEntry entries = 2;
+  // Static dialers can supply a return address. A wildcard IP uses the TCP source IP.
+  string listen_addr = 3;
 }
 message HandshakeResponse {
   string node_id = 1;

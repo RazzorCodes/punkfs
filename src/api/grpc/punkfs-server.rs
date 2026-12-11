@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use tonic::transport::Server;
 
 use punkfs::grpc::service::PunkFsService;
-use punkfs::punk_fs::punk_fs_server::PunkFsServer;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = service.clone();
     tokio::select! {
         result = Server::builder()
-            .add_service(PunkFsServer::from_arc(service))
+            .add_service(service.grpc())
             .serve(addr) => result?,
         _ = shutdown.shutdown_signal() => {
             println!("shutdown requested; exiting");

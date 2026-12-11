@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
 use tokio::sync::Notify;
+use tonic::service::{Interceptor, interceptor::InterceptedService};
 use tonic::{Request, Response, Status};
 
 use crate::core::backing::{Backing, SafePath};
@@ -22,7 +23,7 @@ use crate::core::backing::{Backing, SafePath};
 use crate::core::backing::{derived_guid, read_guid_xattr, write_guid_xattr};
 use crate::core::types::misc::xattr;
 use crate::core::types::{FileAttrData, FsEntryKind};
-use crate::punk_fs::punk_fs_server::PunkFs;
+use crate::punk_fs::punk_fs_server::{PunkFs, PunkFsServer};
 use crate::punk_fs::{
     Access as PbAccess, DirEntry, FileAttr, FileKind, FileTimes as PbFileTimes, FsyncFileRequest,
     FsyncFileResponse, GetAttrRequest, GetAttrResponse, ListDirectoryRequest,
@@ -78,6 +79,19 @@ impl PunkFsService {
             catalog,
             shutdown: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Build the RPC service with a check for the intended backing node.
+    pub fn grpc(self: Arc<Self>) -> InterceptedService<PunkFsServer<Self>, impl Interceptor + Clone> {
+        let service = self.clone();
+        InterceptedService::new(PunkFsServer::from_arc(self), move |request: Request<()>| {
+            if let Err(status) = super::check_target(&request, service.backing.node_id()) {
+                let ctx = crate::telemetry::OperationContext::from_request(&request)?;
+                service.log_io::<()>(&ctx, "route", &Err(status.clone()));
+                return Err(status);
+            }
+            Ok(request)
         })
     }
 

@@ -14,6 +14,9 @@ pub struct HandshakeRequest {
     pub node_id: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "2")]
     pub entries: ::prost::alloc::vec::Vec<PublishedEntry>,
+    /// Static dialers can supply a return address. A wildcard IP uses the TCP source IP.
+    #[prost(string, tag = "3")]
+    pub listen_addr: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -12,12 +12,14 @@ use std::time::{Duration, SystemTime};
 
 use fuser::RenameFlags;
 use tokio::runtime::Runtime;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::core::backing::Backing;
 use crate::core::cache::metadata::{FsNode, ListingOutcome, MetadataCache};
 use crate::core::types::{Access, FileAttrData, FileTimes, FsEntryKind, Stat};
 use crate::core::types::{Availability, FsEntry};
+use crate::grpc::Target;
 use crate::punk_fs::punk_fs_client::PunkFsClient;
 use crate::punk_fs::{
     self, FsyncFileRequest, GetAttrRequest, ListDirectoryRequest, ReadFileRequest, ReadLinkRequest,
@@ -266,7 +268,8 @@ pub struct Store {
     listed: Mutex<HashSet<String>>, // directories already fetched from the server
     rt: Runtime,
     /// One connection per backing node, in stable merge order.
-    nodes: Vec<NodeConn>,
+    nodes: std::sync::RwLock<Vec<Arc<NodeConn>>>,
+    peer_db: Option<Arc<crate::db::persistent::PersistentDb>>,
     node: FsNode, // where am i running right now
     /// Paths contributed by more than one node in the last listing.
     conflicts: Mutex<HashSet<String>>,
@@ -274,11 +277,13 @@ pub struct Store {
     local: Option<Arc<Local>>,
 }
 
-/// A reachable backing node: its identity, its live connection, and when
-/// it last answered.
+type DataClient = PunkFsClient<InterceptedService<Channel, Target>>;
+
+/// A backing node's route and when it last answered.
 struct NodeConn {
     node_id: String,
-    client: PunkFsClient<Channel>,
+    url: String,
+    client: DataClient,
     last_seen: Mutex<Option<SystemTime>>,
 }
 
@@ -418,20 +423,24 @@ impl Store {
                         .connect_timeout(Duration::from_secs(2))
                         .timeout(Duration::from_secs(2))
                         .connect_lazy();
-                    Ok(NodeConn {
+                    Ok(Arc::new(NodeConn {
                         node_id: node_id.clone(),
-                        client: PunkFsClient::new(channel),
+                        url: url.clone(),
+                        client: PunkFsClient::with_interceptor(channel, Target::default()),
                         last_seen: Mutex::new(None),
-                    })
+                    }))
                 })
                 .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?
         };
 
         let mut metadata_cache = MetadataCache::new();
-        if let Some(db_path) = db_path {
+        let peer_db = if let Some(db_path) = db_path {
             let db = crate::db::open(db_path)?;
-            metadata_cache.attach_db(db, cache_ttl, cache_max_entries)?;
-        }
+            metadata_cache.attach_db(db.clone(), cache_ttl, cache_max_entries)?;
+            Some(db)
+        } else {
+            None
+        };
         // The root is synthetic: every node answers "/" with a different
         // guid, but a mount has exactly one root. Its children resolve per
         // node normally.
@@ -465,7 +474,8 @@ impl Store {
             peer_generation: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashSet::new()),
             rt,
-            nodes: conns,
+            nodes: std::sync::RwLock::new(conns),
+            peer_db,
             node: local,
             conflicts: Mutex::new(HashSet::new()),
             local_node_enabled,
@@ -649,11 +659,84 @@ impl Store {
     }
 
     /// The connection owning `node_id`.
-    fn conn_for(&self, node_id: &str) -> Result<&NodeConn, StoreError> {
+    fn conn_for(&self, node_id: &str) -> Result<Arc<NodeConn>, StoreError> {
         self.nodes
+            .read()
+            .unwrap()
             .iter()
             .find(|n| n.node_id == node_id)
+            .cloned()
             .ok_or_else(|| StoreError::Io(format!("unknown node {node_id}")))
+    }
+
+    pub(crate) fn peer_ids(&self) -> Result<Vec<String>, redb::Error> {
+        self.peer_db
+            .as_ref()
+            .map_or(Ok(Vec::new()), |db| db.peer_ids())
+    }
+
+    pub(crate) fn remember_peer(&self, id: &str) -> Result<(), redb::Error> {
+        self.peer_db
+            .as_ref()
+            .map_or(Ok(()), |db| db.remember_peer(id))
+    }
+
+    pub(crate) fn has_peer(&self, id: &str) -> bool {
+        self.conn_for(id).is_ok()
+    }
+
+    pub(crate) fn has_peer_at(&self, id: &str, url: &str) -> bool {
+        self.conn_for(id).is_ok_and(|peer| peer.url == url)
+    }
+
+    pub(crate) fn peer_routes(&self) -> Vec<(String, String)> {
+        self.nodes
+            .read()
+            .unwrap()
+            .iter()
+            .map(|node| (node.node_id.clone(), node.url.clone()))
+            .collect()
+    }
+
+    pub(crate) fn remove_peer(&self, id: &str) {
+        let mut generations = self.peer_generation.lock().unwrap();
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(index) = nodes.iter().position(|node| node.node_id == id) {
+            nodes.remove(index);
+            let generation = generations.entry(id.to_owned()).or_default();
+            *generation = generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn set_peer(
+        &self,
+        node_id: &str,
+        url: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let _guard = self.rt.enter();
+        let channel = Endpoint::from_shared(url.to_owned())?
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .connect_lazy();
+        let conn = Arc::new(NodeConn {
+            node_id: node_id.to_owned(),
+            url: url.to_owned(),
+            client: PunkFsClient::with_interceptor(channel, Target::new(node_id)),
+            last_seen: Mutex::new(None),
+        });
+        let mut generations = self.peer_generation.lock().unwrap();
+        let mut nodes = self.nodes.write().unwrap();
+        if let Some(existing) = nodes.iter_mut().find(|n| n.node_id == node_id) {
+            if existing.url == url {
+                return Ok(());
+            }
+            *existing = conn;
+        } else {
+            nodes.push(conn);
+        }
+        let generation = generations.entry(node_id.to_owned()).or_default();
+        *generation = generation.wrapping_add(1);
+        Ok(())
     }
 
     /// Paths the last listing found claimed by more than one node.
@@ -677,6 +760,8 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         self.nodes
+            .read()
+            .unwrap()
             .first()
             .map(|node| node.node_id.clone())
             .ok_or_else(|| StoreError::Io("no backing nodes configured".into()))
@@ -687,7 +772,7 @@ impl Store {
         &self,
         ctx: &OperationContext,
         path: &str,
-    ) -> Result<(String, PunkFsClient<Channel>), StoreError> {
+    ) -> Result<(String, DataClient), StoreError> {
         let node_id = self.node_of(ctx, path)?;
         let conn = self.conn_for(&node_id)?;
         Ok((node_id.clone(), conn.client.clone()))
@@ -713,10 +798,11 @@ impl Store {
 
         // Fetch in parallel under per-RPC deadlines. Preserve configuration
         // order when applying the outcomes so merging is deterministic.
+        let nodes = self.nodes.read().unwrap().clone();
         let answers = self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
             let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
-            for (index, conn) in self.nodes.iter().enumerate() {
+            for (index, conn) in nodes.iter().enumerate() {
                 let mut client = conn.client.clone();
                 let request = ctx.request(ListDirectoryRequest { path: dir.into() });
                 let permits = permits.clone();
@@ -725,7 +811,7 @@ impl Store {
                     (index, client.list_directory(request).await)
                 });
             }
-            let mut answers: Vec<_> = (0..self.nodes.len()).map(|_| None).collect();
+            let mut answers: Vec<_> = (0..nodes.len()).map(|_| None).collect();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
             while let Ok(Some(result)) = tokio::time::timeout_at(deadline, tasks.join_next()).await
             {
@@ -737,7 +823,7 @@ impl Store {
             answers
         });
 
-        for (conn, answer) in self.nodes.iter().zip(answers) {
+        for (conn, answer) in nodes.iter().zip(answers) {
             match answer {
                 Some(Ok(resp)) => {
                     conn.touch();
@@ -1126,7 +1212,7 @@ impl StoreApi for Store {
         let Some(local) = self.local.as_deref() else {
             return self.fetch_listing(ctx, dir, true);
         };
-        if !self.nodes.is_empty() {
+        if !self.nodes.read().unwrap().is_empty() {
             let result = self.fetch_listing(ctx, dir, true);
             if result.is_err() {
                 local.log(ctx, "remote_listing", &result);
@@ -1401,7 +1487,8 @@ impl StoreApi for Store {
         // Capacity is reported by the first reachable node: an aggregate
         // would claim space no single node can actually serve.
         let mut resp = None;
-        for conn in &self.nodes {
+        let nodes = self.nodes.read().unwrap().clone();
+        for conn in nodes {
             let mut client = conn.client.clone();
             if let Ok(answer) = self
                 .rt

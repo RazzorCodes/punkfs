@@ -21,6 +21,8 @@ pub struct Config {
     pub listen: Option<SocketAddr>,
     pub db_path: PathBuf,
     pub peers: Vec<(String, String)>,
+    pub discovery_interface: Option<String>,
+    pub discovery_timeout: Duration,
     pub cache_ttl: Duration,
     pub cache_max_entries: usize,
     pub route_console: bool,
@@ -70,6 +72,8 @@ fn initialize(
         } else {
             cli.peers
         },
+        discovery_interface: file.discovery_interface,
+        discovery_timeout: file.discovery_timeout,
         cache_ttl: file.cache_ttl,
         cache_max_entries: file.cache_max_entries,
         route_console,
@@ -86,6 +90,8 @@ pub struct NodeTomlConfig {
     pub listen: Option<SocketAddr>,
     pub db_path: Option<PathBuf>,
     pub peers: Vec<(String, String)>,
+    pub discovery_interface: Option<String>,
+    pub discovery_timeout: Duration,
     pub cache_ttl: Duration,
     pub cache_max_entries: usize,
     pub route_console: Option<bool>,
@@ -99,6 +105,8 @@ impl Default for NodeTomlConfig {
             listen: None,
             db_path: None,
             peers: Vec::new(),
+            discovery_interface: None,
+            discovery_timeout: Duration::from_secs(60),
             cache_ttl: Duration::from_millis(DEFAULT_CACHE_TTL_MS),
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
             route_console: None,
@@ -130,6 +138,13 @@ impl NodeTomlConfig {
         }
         if let Some(db_path) = get_string(&doc, "db_path")? {
             cfg.db_path = Some(resolve_relative(source, Path::new(&db_path)));
+        }
+        cfg.discovery_interface = get_string(&doc, "discovery_interface")?;
+        if let Some(seconds) = get_int(&doc, &["discovery_timeout_secs"])? {
+            if seconds < 0 {
+                return Err("discovery_timeout_secs must be non-negative".into());
+            }
+            cfg.discovery_timeout = Duration::from_secs(seconds as u64);
         }
         if let Some(ttl_ms) = get_int(&doc, &["cache_ttl_ms"])? {
             if ttl_ms < 0 {

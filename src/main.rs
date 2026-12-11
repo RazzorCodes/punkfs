@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_id: config.node_id,
             listen,
             peers: config.peers,
+            discovery_interface: config.discovery_interface,
+            discovery_timeout: config.discovery_timeout,
             route_console: config.route_console,
             db_path: Some(config.db_path),
             cache_ttl: Some(config.cache_ttl),
