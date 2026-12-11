@@ -11,6 +11,10 @@
 //! end. No synthetic in-process mocks; the real binaries are the system
 //! under test.
 
+mod heartbeat;
+#[path = "jackrabbit.rs"]
+mod jackrabbit_wire;
+
 #[path = "../posix_contract/mod.rs"]
 mod posix_contract;
 
@@ -167,6 +171,61 @@ impl Drop for Node {
 
 fn url(addr: SocketAddr) -> String {
     format!("http://{addr}")
+}
+
+#[test]
+fn jackrabbit_folder_pull_and_fail_closed_create() {
+    if !require_fuse() {
+        return;
+    }
+    let addr = addresses(4);
+    let aroot = tempfile::tempdir().unwrap();
+    let broot = tempfile::tempdir().unwrap();
+    std::fs::create_dir(broot.path().join("remote")).unwrap();
+    std::fs::write(broot.path().join("remote/data"), b"from-b").unwrap();
+    let a = Node::start("a", aroot, addr[0], &[("b".into(), addr[1])]);
+    let mut b = Node::start("b", broot, addr[1], &[("a".into(), addr[0])]);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !std::fs::read_dir(a.path())
+        .unwrap()
+        .any(|e| e.unwrap().file_name() == "remote")
+    {
+        assert!(Instant::now() < deadline, "folder pull never completed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        std::fs::read(a.path().join("remote/data")).unwrap(),
+        b"from-b"
+    );
+    std::fs::File::create_new(a.path().join("fresh")).unwrap();
+    assert_eq!(
+        std::fs::File::create_new(b.path().join("fresh"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    // Both may conservatively decline a simultaneous claim, but both must not win.
+    let gate = std::sync::Barrier::new(2);
+    let create = |root: &Path| {
+        gate.wait();
+        std::fs::File::create_new(root.join("race"))
+    };
+    std::thread::scope(|s| {
+        let left = s.spawn(|| create(a.path()));
+        let right = create(b.path());
+        let left = left.join().unwrap();
+        assert!(!(left.is_ok() && right.is_ok()));
+        for err in [left, right].into_iter().filter_map(Result::err) {
+            assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+        }
+    });
+    b.stop();
+    assert_eq!(
+        std::fs::File::create_new(a.path().join("offline"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ETIMEDOUT)
+    );
 }
 
 /// Reserve `n` distinct loopback ports.
@@ -576,10 +635,7 @@ fn concurrent_owner_append(node_count: usize) {
                 assert!(Instant::now() < deadline, "owner file not visible");
                 std::thread::sleep(Duration::from_millis(25));
             }
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(path)
-                .unwrap()
+            std::fs::OpenOptions::new().append(true).open(path).unwrap()
         })
         .collect();
     let barrier = Barrier::new(2);
@@ -750,15 +806,23 @@ fn blackbox_reused_peer_address_cannot_serve_the_old_owners_file() {
     let replacement = Node::start("different-owner", replacement_root, addrs[1], &[]);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        assert!(std::fs::read(&path).is_err(), "served the wrong owner's file");
+        assert!(
+            std::fs::read(&path).is_err(),
+            "served the wrong owner's file"
+        );
         assert!(
             handle.write_at(b"wrong", 0).is_err(),
             "wrote to the wrong owner"
         );
-        // Force a request after reconnect, rather than passing while the old channel is down.
+        // The background dialer must reach the replacement, but it must never
+        // open the metadata gate: the stable identity doesn't match.
         let log = std::fs::read_to_string(replacement._logs.path().join("node.jsonl"))
             .unwrap_or_default();
-        if log.contains("\"operation\":\"route\"") {
+        assert!(
+            !log.contains("\"operation\":\"route\""),
+            "a foreground RPC reached the wrong owner"
+        );
+        if log.contains("inbound session failed") {
             break;
         }
         assert!(
@@ -832,11 +896,12 @@ fn blackbox_avahi_enrollment_and_changed_address() {
     nodes[2].stop();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let log = std::fs::read_to_string(nodes[0]._logs.path().join("node.jsonl"))
-            .unwrap_or_default();
-        if log.lines().any(|line| {
-            line.contains("peer advertisement withdrawn") && line.contains(&ids[2])
-        }) {
+        let log =
+            std::fs::read_to_string(nodes[0]._logs.path().join("node.jsonl")).unwrap_or_default();
+        if log
+            .lines()
+            .any(|line| line.contains("peer advertisement withdrawn") && line.contains(&ids[2]))
+        {
             break;
         }
         assert!(
@@ -846,9 +911,11 @@ fn blackbox_avahi_enrollment_and_changed_address() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(std::fs::read(nodes[0].path().join("seed-2")).is_err());
-    assert!(std::fs::read_dir(nodes[0].path())
-        .unwrap()
-        .any(|entry| entry.unwrap().file_name() == "seed-2"));
+    assert!(
+        std::fs::read_dir(nodes[0].path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "seed-2")
+    );
     std::fs::write(nodes[2].path().join("after-restart"), b"new owner file").unwrap();
 
     // Restart a survivor with its existing DB while the owner is offline.
@@ -966,6 +1033,7 @@ fn blackbox_three_nodes_owner_offline_and_rejoins() {
     for (i, root) in roots.iter().enumerate() {
         std::fs::write(root.path().join(format!("file-{i}")), b"original").unwrap();
     }
+    let survivor_backing = std::fs::File::open(roots[1].path()).unwrap();
     let mut nodes: Vec<_> = roots
         .into_iter()
         .enumerate()
@@ -1006,10 +1074,24 @@ fn blackbox_three_nodes_owner_offline_and_rejoins() {
     }
     drop(handles);
 
-    // The offline owner gains a file directly on its uncovered backing while
-    // a survivor creates the same name in the merged namespace.
+    // An unanswered create check refuses a mounted create. Out-of-band backing
+    // changes can still conflict; keep exercising rejoin reconciliation below.
+    assert_eq!(
+        std::fs::File::create_new(nodes[1].path().join("collision.txt"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ETIMEDOUT)
+    );
     std::fs::write(nodes[0].path().join("collision.txt"), b"offline owner").unwrap();
-    std::fs::write(nodes[1].path().join("collision.txt"), b"incumbent").unwrap();
+    use std::os::fd::AsRawFd;
+    std::fs::write(
+        format!(
+            "/proc/self/fd/{}/collision.txt",
+            survivor_backing.as_raw_fd()
+        ),
+        b"incumbent",
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::fs::read(nodes[2].path().join("collision.txt"))
         .ok()
@@ -1396,7 +1478,7 @@ fn blackbox_toml_config_and_redb_persist_inodes_across_restart() {
     let mut child_a = spawn_from_toml(&toml_a, dir_a.path());
     let mut child_b = spawn_from_toml(&toml_b, dir_b.path());
 
-    // Wait for handshake to make node a's startup-scanned file visible on node b.
+    // Browsing node b fetches node a's directory entries over gRPC.
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::fs::metadata(dir_b.path().join("seed.txt")).is_err() {
         assert!(Instant::now() < deadline, "seed.txt not visible on peer b");

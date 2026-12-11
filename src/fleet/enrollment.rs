@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::grpc::peer::AddPeer;
 use crate::store::Store;
 use crate::telemetry::{self, Event, Severity};
 
@@ -172,7 +171,6 @@ pub(crate) fn start(
     manual: HashMap<String, String>,
     found_ids: Found,
     known: Vec<String>,
-    add: AddPeer,
 ) -> Discovery {
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
@@ -300,7 +298,6 @@ pub(crate) fn start(
                         let mut candidates = peers.write().unwrap();
                         if candidates.get(&id) != Some(&url) {
                             candidates.insert(id.clone(), url.clone());
-                            let _ = add.send((id.clone(), url.clone(), false));
                         }
                         discovered.insert(id, url);
                     }
@@ -326,8 +323,7 @@ pub(crate) fn start(
                             None,
                         );
                         if let Some(url) = fallback {
-                            candidates.insert(id.clone(), url.clone());
-                            let _ = add.send((id, url.clone(), true));
+                            candidates.insert(id, url.clone());
                         } else {
                             candidates.remove(&id);
                         }

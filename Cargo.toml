@@ -6,6 +6,7 @@ edition = "2024"
 license = "0BSD"
 
 [dependencies]
+jackrabbit = { path = "vendor/jackrabbit", features = ["jackrabbit-tcp"] }
 fuser = "0.18.0"
 libc = "0.2"
 prost = "0.14.6"

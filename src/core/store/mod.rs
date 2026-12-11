@@ -281,6 +281,7 @@ pub trait StoreApi: Send + Sync {
 }
 
 pub struct Store {
+    pub(crate) control: std::sync::OnceLock<Arc<crate::fleet::jackrabbit::Mesh>>,
     metadata_cache: Mutex<MetadataCache>,
     // Fence in-flight listings against catalog changes applied since they started.
     peer_generation: Mutex<HashMap<String, u64>>,
@@ -340,14 +341,6 @@ impl Store {
         Self::new_nodes_mode(nodes, local, false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_with_local(
-        nodes: &[(String, String)],
-        local: FsNode,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_nodes_mode(nodes, local, true)
-    }
-
     /// Pin the local backing directory before it is covered by a FUSE mount.
     pub fn new_local(
         nodes: &[(String, String)],
@@ -387,7 +380,7 @@ impl Store {
         Ok(store)
     }
 
-    pub(crate) fn set_local_publisher(&self, publisher: crate::grpc::peer::Publisher) {
+    pub(crate) fn set_local_publisher(&self, publisher: crate::fleet::peer::Publisher) {
         self.local
             .as_ref()
             .expect("local backing is configured")
@@ -498,6 +491,7 @@ impl Store {
             node: local,
             conflicts: Mutex::new(HashSet::new()),
             local_node_enabled,
+            control: Default::default(),
             local: None,
         })
     }
@@ -618,55 +612,6 @@ impl Store {
         Ok(accepted)
     }
 
-    /// Merge unsolicited metadata without treating missing entries as deletion.
-    /// Conflicting contributions remain inaccessible rather than replacing a
-    /// previously known owner. Caller validates the peer and all wire data.
-    pub(crate) fn ingest_peer_entries(
-        &self,
-        ctx: &OperationContext,
-        peer: &str,
-        entries: Vec<FsEntry>,
-    ) -> Result<usize, StoreError> {
-        let mut generations = self.peer_generation.lock().unwrap();
-        let generation = generations.entry(peer.to_owned()).or_default();
-        *generation = generation.wrapping_add(1);
-        let mut cache = self.metadata_cache.lock().unwrap();
-        Self::check_persistence(&cache)?;
-        let mut conflicts = Vec::new();
-        let mut accepted = 0;
-        for entry in entries {
-            if let Some(known) = cache.lookup_entry_by_path(&entry.path) {
-                if known.node_id != peer {
-                    if known.kind == FsEntryKind::Directory && entry.kind == FsEntryKind::Directory
-                    {
-                        continue;
-                    }
-                    conflicts.push(entry.path.clone());
-                    continue;
-                }
-                // Do not let a delayed announcement roll back fresher state.
-                if known.guid != entry.guid {
-                    conflicts.push(entry.path.clone());
-                }
-                continue;
-            }
-            if let Some(known) = cache.lookup_entry_by_guid(peer, &entry.guid) {
-                conflicts.push(entry.path.clone());
-                conflicts.push(known.path.clone());
-                continue;
-            }
-            cache.upsert_entry_in(ctx, entry);
-            Self::check_admission(&cache)?;
-            accepted += 1;
-        }
-        if !conflicts.is_empty() {
-            self.conflicts.lock().unwrap().extend(conflicts);
-        }
-        drop(cache);
-        drop(generations);
-        Ok(accepted)
-    }
-
     /// How long a node may stay silent before its entries are treated as
     /// inaccessible. Overridable through the environment for tests.
     fn reachability_window() -> Duration {
@@ -700,21 +645,8 @@ impl Store {
             .map_or(Ok(()), |db| db.remember_peer(id))
     }
 
-    pub(crate) fn has_peer(&self, id: &str) -> bool {
-        self.conn_for(id).is_ok()
-    }
-
     pub(crate) fn has_peer_at(&self, id: &str, url: &str) -> bool {
         self.conn_for(id).is_ok_and(|peer| peer.url == url)
-    }
-
-    pub(crate) fn peer_routes(&self) -> Vec<(String, String)> {
-        self.nodes
-            .read()
-            .unwrap()
-            .iter()
-            .map(|node| (node.node_id.clone(), node.url.clone()))
-            .collect()
     }
 
     pub(crate) fn remove_peer(&self, id: &str) {
@@ -786,6 +718,13 @@ impl Store {
             .ok_or_else(|| StoreError::Io("no backing nodes configured".into()))
     }
 
+    /// Standalone data clients have no control plane; keep their normal gRPC behavior.
+    fn can_contact(&self, conn: &NodeConn) -> bool {
+        self.control
+            .get()
+            .is_none_or(|mesh| mesh.reachable(&conn.node_id, &conn.url))
+    }
+
     /// The connection that should serve `path`.
     fn client_for(
         &self,
@@ -794,7 +733,10 @@ impl Store {
     ) -> Result<(String, DataClient), StoreError> {
         let node_id = self.node_of(ctx, path)?;
         let conn = self.conn_for(&node_id)?;
-        Ok((node_id.clone(), conn.client.clone()))
+        if !self.can_contact(&conn) {
+            return Err(StoreError::Inaccessible(node_id));
+        }
+        Ok((node_id, conn.client.clone()))
     }
 
     /// Ask every node to list `dir`, concurrently, and reconcile the union.
@@ -822,6 +764,10 @@ impl Store {
             let mut tasks = tokio::task::JoinSet::new();
             let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
             for (index, conn) in nodes.iter().enumerate() {
+                // Leave the answer as None: reconciliation retains the owner's cached names.
+                if !self.can_contact(conn) {
+                    continue;
+                }
                 let mut client = conn.client.clone();
                 let request = ctx.request(ListDirectoryRequest { path: dir.into() });
                 let permits = permits.clone();
@@ -900,6 +846,15 @@ impl Store {
         } else {
             Err(StoreError::Io("no backing node answered".into()))
         }
+    }
+
+    /// A notification is a hint, not a mutation. Fence older in-flight pulls;
+    /// the next access pulls current data even if the last hint was lost.
+    pub(crate) fn peer_changed(&self, owner: &str, path: &str) {
+        let mut generations = self.peer_generation.lock().unwrap();
+        let generation = generations.entry(owner.to_string()).or_default();
+        *generation = generation.wrapping_add(1);
+        self.invalidate(&parent_of(path));
     }
 
     /// Forget a cached directory so the next access refetches it.
@@ -1262,6 +1217,11 @@ impl StoreApi for Store {
             });
         };
         self.ensure_listed_in(ctx, &parent_of(path))?;
+        let _claim = self
+            .control
+            .get()
+            .map(|mesh| self.rt.block_on(mesh.claim(ctx, path)))
+            .transpose()?;
         match entry {
             CreateEntry::File { mode } => local
                 .create(self, ctx, path, mode, Some(libc::O_WRONLY))
@@ -1309,6 +1269,11 @@ impl StoreApi for Store {
     ) -> Result<(u64, FileDescription), StoreError> {
         let local = self.local.as_ref().ok_or(StoreError::Local(libc::ENOSYS))?;
         self.ensure_listed_in(ctx, &parent_of(path))?;
+        let _claim = self
+            .control
+            .get()
+            .map(|mesh| self.rt.block_on(mesh.claim(ctx, path)))
+            .transpose()?;
         let (inode, file) = local.create(self, ctx, path, mode, Some(flags))?;
         Ok((
             inode,
@@ -1349,7 +1314,12 @@ impl StoreApi for Store {
             })))
             .map_err(StoreError::from)?;
         conn.touch();
-        FileDescription::remote(conn, self.rt.clone(), response.into_inner().handle)
+        FileDescription::remote(
+            conn,
+            self.rt.clone(),
+            self.control.get().cloned(),
+            response.into_inner().handle,
+        )
     }
 
     fn read_in(
@@ -1718,6 +1688,13 @@ impl Store {
     fn require_reachable(&self, ctx: &OperationContext, path: &str) -> Result<(), StoreError> {
         let node_id = self.node_of(ctx, path)?;
         let conn = self.conn_for(&node_id)?;
+        if self.control.get().is_some() {
+            return if self.can_contact(&conn) {
+                Ok(())
+            } else {
+                Err(StoreError::Inaccessible(node_id))
+            };
+        }
         if conn.reachable(Self::reachability_window()) {
             return Ok(());
         }

@@ -23,13 +23,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 
 use crate::core::backing::Backing;
-use crate::grpc::peer;
+use crate::fleet::peer;
 use crate::grpc::service::PunkFsService;
-use crate::punk_fs::peer_metadata_server::PeerMetadataServer;
 use crate::telemetry::{Event, Severity};
 
 /// Configuration for one mounted and served backing directory.
@@ -75,6 +73,9 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     // A loopback-only listener is not reachable from the LAN. An explicit
     // interface can still enable local discovery.
     let discover = !config.listen.ip().is_loopback() || config.discovery_interface.is_some();
+    if config.node_id.len() > 256 || config.peers.iter().any(|(id, _)| id.len() > 256) {
+        return Err("peer IDs must fit the Jackrabbit hello".into());
+    }
     let limit = fleet::enrollment::MAX_NODE_ID_BYTES;
     if discover && config.node_id.len() > limit {
         return Err(format!("node ID must be at most {limit} bytes for Avahi discovery").into());
@@ -97,7 +98,6 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         .max_blocking_threads(32)
         .enable_all()
         .build()?;
-    let (publisher, publications) = peer::publisher(backing.clone());
     let store = Arc::new(Store::new_with_backing(
         &[],
         backing.clone(),
@@ -106,11 +106,8 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         config.cache_max_entries,
     )?);
     for (id, url) in &config.peers {
-        store
-            .set_peer(id, url)
-            .map_err(std::io::Error::other)?;
+        store.set_peer(id, url).map_err(std::io::Error::other)?;
     }
-    store.set_local_publisher(publisher);
     let known_peers = store.peer_ids()?;
     fleet::enrollment::searching(&known_peers);
 
@@ -131,6 +128,34 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
             .insert("entries".into(), serde_json::json!(scanned));
         logger.emit_in(&scan_ctx, event);
     }
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let peers: fleet::enrollment::Peers = Arc::new(std::sync::RwLock::new(
+        config.peers.iter().cloned().collect(),
+    ));
+    let found: fleet::enrollment::Found = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let mut state = config
+        .db_path
+        .clone()
+        .unwrap_or_else(|| config::NodeTomlConfig::default_db_path(&config.node_id))
+        .into_os_string();
+    state.push(".jr-clock");
+    let mesh = fleet::jackrabbit::Mesh::new(
+        actual_addr,
+        std::path::Path::new(&state),
+        peers.clone(),
+        found.clone(),
+        backing.clone(),
+        &store,
+    )?;
+    store
+        .control
+        .set(mesh.clone())
+        .map_err(|_| "control already initialized")?;
+    let (publisher, changes) = peer::notifications(backing.clone());
+    store.set_local_publisher(publisher);
+    runtime.spawn(mesh.clone().updates(changes));
+    runtime.spawn(mesh.clone().dial());
     let session = PunkFs::mount(
         &config.mountpoint,
         MountOptions {
@@ -138,35 +163,13 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
             route_console: config.route_console,
         },
     )?;
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let peers: fleet::enrollment::Peers = Arc::new(std::sync::RwLock::new(
-        config.peers.iter().cloned().collect(),
-    ));
-    let found: fleet::enrollment::Found = Arc::new(std::sync::Mutex::new(HashSet::new()));
-    let control = peer::Control::new(backing.clone(), store.clone(), &config.peers)
-        .allow_enrollment(peers.clone(), found.clone());
-    let add = peer::start(
-        &runtime,
-        backing.clone(),
-        store.clone(),
-        peers.clone(),
-        found.clone(),
-        known_peers.iter().cloned().collect(),
-        actual_addr,
-        publications,
-    );
-    for (id, url) in &config.peers {
-        let _ = add.send((id.clone(), url.clone(), true));
-    }
     let service = PunkFsService::from_backing_with_catalog(backing, false, Some(store.clone()));
     let mut server = runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         Server::builder()
             .concurrency_limit_per_connection(32)
             .add_service(service.grpc())
-            .add_service(PeerMetadataServer::new(control))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+            .serve_with_incoming_shutdown(mesh.serve(listener), async {
                 let _ = shutdown_rx.await;
             })
             .await
@@ -183,7 +186,6 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
             config.peers.iter().cloned().collect(),
             found,
             known_peers,
-            add,
         )
     });
     lifecycle(Severity::Info, "node started", &config.node_id);

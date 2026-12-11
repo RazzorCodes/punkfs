@@ -22,6 +22,7 @@ enum Target {
 
 struct Remote {
     conn: Arc<NodeConn>,
+    mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
     rt: Arc<Runtime>,
     handle: String,
 }
@@ -31,6 +32,13 @@ impl Remote {
         &self,
         future: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     ) -> Result<T, StoreError> {
+        if self
+            .mesh
+            .as_ref()
+            .is_some_and(|m| !m.reachable(&self.conn.node_id, &self.conn.url))
+        {
+            return Err(StoreError::Inaccessible(self.conn.node_id.clone()));
+        }
         let response = self.rt.block_on(future).map_err(StoreError::from)?;
         self.conn.touch();
         Ok(response.into_inner())
@@ -47,13 +55,19 @@ impl FileDescription {
     pub(super) fn remote(
         conn: Arc<NodeConn>,
         rt: Arc<Runtime>,
+        mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
         handle: String,
     ) -> Result<Self, StoreError> {
         if handle.is_empty() {
             return Err(StoreError::Io("owner returned an empty file handle".into()));
         }
         Ok(Self {
-            target: Target::Remote(Remote { conn, rt, handle }),
+            target: Target::Remote(Remote {
+                conn,
+                rt,
+                mesh,
+                handle,
+            }),
         })
     }
 

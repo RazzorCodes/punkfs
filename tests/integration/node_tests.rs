@@ -219,7 +219,10 @@ fn manual_address_is_matched_by_the_peers_advertised_id() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(fs::read(b.path().join("local-file")).unwrap(), b"manual-test");
+    assert_eq!(
+        fs::read(b.path().join("local-file")).unwrap(),
+        b"manual-test"
+    );
     assert!(a.stop().success());
     assert!(b.stop().success());
     let db = redb::Database::open(a.logs.path().join("catalog.redb")).unwrap();
@@ -366,7 +369,7 @@ fn inbound_rename_keeps_owner_inode_after_restart() {
 }
 
 #[test]
-fn startup_handshake_includes_existing_symlinks() {
+fn listing_caches_existing_remote_symlinks() {
     if !require_fuse() {
         return;
     }
@@ -374,7 +377,12 @@ fn startup_handshake_includes_existing_symlinks() {
     let mut a = Node::start("a", addrs[0], &[("b", addrs[1])], "a.txt");
     std::os::unix::fs::symlink("a.txt", a.raw("existing-link")).unwrap();
     let mut b = Node::start("b", addrs[1], &[("a", addrs[0])], "b.txt");
-    let _ = wait_event(&b, "handshake", "peer handshake completed");
+    wait_event(&b, "enroll", "peer enrolled");
+    assert!(
+        fs::read_dir(b.path())
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "existing-link")
+    );
     assert!(a.stop().success());
     let metadata = fs::symlink_metadata(b.path().join("existing-link")).unwrap();
     assert!(metadata.file_type().is_symlink());
@@ -389,11 +397,11 @@ fn symlink_creation_publishes_and_cross_node_targets_resolve() {
     let addrs = addresses(2);
     let mut a = Node::start("a", addrs[0], &[("b", addrs[1])], "a.txt");
     let mut b = Node::start("b", addrs[1], &[("a", addrs[0])], "b.txt");
-    let _ = wait_event(&a, "handshake", "peer handshake completed");
-    let _ = wait_event(&b, "handshake", "peer handshake completed");
+    wait_event(&a, "enroll", "peer enrolled");
+    wait_event(&b, "enroll", "peer enrolled");
     std::os::unix::fs::symlink("b.txt", a.path().join("link")).unwrap();
-    let sent = wait_event(&a, "publish_create", "creation metadata published");
-    let accepted = wait_event(&b, "publish_create", "creation metadata accepted");
+    let sent = wait_event(&a, "punkfs.update", "hint admitted");
+    let accepted = wait_event(&b, "punkfs.update", "hint received");
     assert_eq!(sent["correlation_id"], accepted["correlation_id"]);
     assert_eq!(
         fs::read_link(b.path().join("link")).unwrap(),
@@ -520,7 +528,7 @@ fn wait_event(node: &Node, operation: &str, message: &str) -> serde_json::Value 
         if let Ok(text) = fs::read_to_string(node.logs.path().join("node.jsonl")) {
             for line in text.lines() {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
-                    && value["component"] == "peer.metadata"
+                    && value["component"] == "peer.control"
                     && value["operation"] == operation
                     && value["message"] == message
                 {
@@ -534,25 +542,26 @@ fn wait_event(node: &Node, operation: &str, message: &str) -> serde_json::Value 
 }
 
 #[test]
-fn startup_handshake_populates_cache_without_browsing_the_peer() {
+fn enrollment_does_not_populate_cache_without_browsing_the_peer() {
     if !require_fuse() {
         return;
     }
     let addrs = addresses(2);
+    let mut b = Node::start("b", addrs[1], &[], "b.txt");
+    fs::create_dir(b.raw("quiet")).unwrap();
+    fs::write(b.raw("quiet/unvisited"), b"private").unwrap();
     let mut a = Node::start("a", addrs[0], &[("b", addrs[1])], "a.txt");
-    let mut b = Node::start("b", addrs[1], &[("a", addrs[0])], "b.txt");
-    // No FUSE access to A has listed B before this event.
-    let _ = wait_event(&b, "handshake", "peer handshake completed");
-    assert!(b.stop().success());
-    let names: Vec<_> = fs::read_dir(a.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert!(
-        names.iter().any(|name| name == "b.txt"),
-        "handshake must populate the offline peer cache"
-    );
+    // Mount setup may browse root. Nothing has requested /quiet on A.
+    wait_event(&a, "enroll", "peer enrolled");
     assert!(a.stop().success());
+    let db =
+        punkfs::db::persistent::PersistentDb::open(&a.logs.path().join("catalog.redb")).unwrap();
+    assert_eq!(
+        db.get_inode("/quiet/unvisited").unwrap(),
+        None,
+        "enrollment imported an unvisited subtree"
+    );
+    assert!(b.stop().success());
 }
 
 #[test]
@@ -563,11 +572,12 @@ fn creation_is_published_with_the_fuse_correlation_id() {
     let addrs = addresses(2);
     let mut a = Node::start("a", addrs[0], &[("b", addrs[1])], "a.txt");
     let mut b = Node::start("b", addrs[1], &[("a", addrs[0])], "b.txt");
-    let _ = wait_event(&b, "handshake", "peer handshake completed");
+    wait_event(&a, "enroll", "peer enrolled");
+    wait_event(&b, "enroll", "peer enrolled");
     fs::write(a.path().join("published.txt"), b"private payload").unwrap();
-    let accepted = wait_event(&b, "publish_create", "creation metadata accepted");
+    let accepted = wait_event(&b, "punkfs.update", "hint received");
     let correlation = accepted["correlation_id"].as_str().unwrap().to_string();
-    let _ = wait_event(&a, "publish_create", "creation metadata published");
+    wait_event(&a, "punkfs.update", "hint admitted");
     assert!(a.stop().success());
     let a_log = fs::read_to_string(a.logs.path().join("node.jsonl")).unwrap();
     let events: Vec<serde_json::Value> = a_log
@@ -581,8 +591,8 @@ fn creation_is_published_with_the_fuse_correlation_id() {
                 && e["operation"] == "create"
                 && e["correlation_id"] == correlation)
     );
-    assert!(events.iter().any(|e| e["component"] == "peer.metadata"
-        && e["operation"] == "publish_create"
+    assert!(events.iter().any(|e| e["component"] == "peer.control"
+        && e["operation"] == "punkfs.update"
         && e["correlation_id"] == correlation));
     assert!(!a_log.contains("private payload"));
     let names: Vec<_> = fs::read_dir(b.path())
@@ -590,8 +600,8 @@ fn creation_is_published_with_the_fuse_correlation_id() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert!(
-        names.iter().any(|name| name == "published.txt"),
-        "create notification should reserve name after owner goes offline"
+        !names.iter().any(|name| name == "published.txt"),
+        "a hint must not insert metadata without a listing"
     );
     assert!(b.stop().success());
 }
@@ -603,10 +613,13 @@ fn publication_failure_is_correlated_and_info_threshold_filters_debug() {
     }
     let addrs = addresses(2);
     let mut a = Node::start_with_level("a", addrs[0], &[("b", addrs[1])], "a.txt", "info");
-    let handshake = wait_event(&a, "handshake", "peer handshake failed; retrying");
-    assert_eq!(handshake["severity"], "warning");
-    fs::write(a.path().join("private-name"), b"private content").unwrap();
-    let failed = wait_event(&a, "publish_create", "creation metadata publication failed");
+    assert_eq!(
+        fs::write(a.path().join("private-name"), b"private content")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ETIMEDOUT)
+    );
+    let failed = wait_event(&a, "punkfs.exists", "incomplete create answers");
     assert_eq!(failed["severity"], "warning");
     assert!(failed["correlation_id"].as_str().is_some());
     assert!(a.stop().success());
@@ -625,14 +638,14 @@ fn publication_failure_is_correlated_and_info_threshold_filters_debug() {
 }
 
 #[test]
-fn only_file_creation_is_published_and_parent_is_included() {
+fn directory_and_child_metadata_are_fetched_by_browsing() {
     if !require_fuse() {
         return;
     }
     let addrs = addresses(2);
     let mut a = Node::start("a", addrs[0], &[("b", addrs[1])], "a.txt");
     let mut b = Node::start("b", addrs[1], &[("a", addrs[0])], "b.txt");
-    let _ = wait_event(&b, "handshake", "peer handshake completed");
+    wait_event(&b, "enroll", "peer enrolled");
     fs::create_dir(a.path().join("dir")).unwrap();
     fs::OpenOptions::new()
         .append(true)
@@ -640,15 +653,18 @@ fn only_file_creation_is_published_and_parent_is_included() {
         .unwrap()
         .write_all(b"-modified")
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    let log = fs::read_to_string(b.logs.path().join("node.jsonl")).unwrap();
+    wait_event(&b, "punkfs.update", "hint received");
     assert!(
-        !log.contains("creation metadata accepted"),
-        "mkdir and writes must not publish"
+        fs::read_dir(b.path())
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "dir")
     );
     fs::write(a.path().join("dir/new"), b"body").unwrap();
-    let _ = wait_event(&b, "publish_create", "creation metadata accepted");
-    let _ = wait_event(&a, "publish_create", "creation metadata published");
+    assert!(
+        fs::read_dir(b.path().join("dir"))
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "new")
+    );
     assert!(a.stop().success());
     let names: Vec<_> = fs::read_dir(b.path().join("dir"))
         .unwrap()

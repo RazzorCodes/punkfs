@@ -25,7 +25,7 @@ mod misc;
 pub(crate) struct Local {
     backing: Arc<Backing>,
     mutation: Mutex<()>,
-    publisher: Mutex<Option<crate::grpc::peer::Publisher>>,
+    publisher: Mutex<Option<crate::fleet::peer::Publisher>>,
 }
 
 use error::from_io as error;
@@ -39,7 +39,7 @@ impl Local {
         })
     }
 
-    pub(crate) fn set_publisher(&self, publisher: crate::grpc::peer::Publisher) {
+    pub(crate) fn set_publisher(&self, publisher: crate::fleet::peer::Publisher) {
         *self.publisher.lock().unwrap() = Some(publisher);
     }
 
@@ -269,7 +269,7 @@ impl Local {
             };
             match entry.and_then(|entry| store.upsert_local_in(ctx, entry)) {
                 Ok(inode) => {
-                    if !directory && let Some(publisher) = self.publisher.lock().unwrap().as_ref() {
+                    if let Some(publisher) = self.publisher.lock().unwrap().as_ref() {
                         publisher.created(ctx, path);
                     }
                     Ok((inode, file))

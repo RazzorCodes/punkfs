@@ -5,7 +5,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry =
         punkfs::telemetry::init_global(punkfs::telemetry::Config::from_env("punkfs")?)?;
     let config = punkfs::config::parser::parse()?;
-    if let Some(listen) = config.listen {
+    if config.listen.is_some() || !config.peers.is_empty() || config.discovery_interface.is_some() {
+        let listen = config
+            .listen
+            .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
         return punkfs::run(punkfs::NodeConfig {
             mountpoint: config.mountpoint,
             node_id: config.node_id,

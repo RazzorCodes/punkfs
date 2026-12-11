@@ -81,6 +81,10 @@ impl OperationContext {
         let text = value
             .to_str()
             .map_err(|_| Status::invalid_argument("invalid correlation id"))?;
+        Self::from_id(text)
+    }
+
+    pub(crate) fn from_id(text: &str) -> Result<Self, Status> {
         if text.len() != 36 {
             return Err(Status::invalid_argument("invalid correlation id"));
         }
