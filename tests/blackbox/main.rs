@@ -16,6 +16,8 @@ mod heartbeat;
 mod jackrabbit_wire;
 mod operation_events;
 mod shared_mount;
+mod work_connector;
+mod work_pair;
 
 #[path = "../posix_contract/mod.rs"]
 mod posix_contract;

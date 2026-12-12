@@ -281,7 +281,19 @@ pub trait StoreApi: Send + Sync {
     ) -> Result<(), StoreError>;
 }
 
+/// Best-effort invalidation hint for one open, scoped to the owner that issued the GUID.
+#[derive(Clone, Debug)]
+pub struct RemoteChange {
+    pub owner_node: String,
+    pub change: punk_fs::FileChange,
+}
+
 pub struct Store {
+    changes: tokio::sync::broadcast::Sender<RemoteChange>,
+    work_application: Arc<crate::grpc::work::Application>,
+    // Lazily constructed only by standalone clients and compatibility helpers.
+    work_hub: std::sync::OnceLock<Arc<jackrabbit::work::WorkHub>>,
+    work_id: String,
     pub(crate) control: std::sync::OnceLock<Arc<crate::fleet::jackrabbit::Mesh>>,
     metadata_cache: Mutex<MetadataCache>,
     // Fence in-flight listings against catalog changes applied since they started.
@@ -394,6 +406,8 @@ async fn rpc<T>(
 
 /// A backing node's route and when it last answered.
 struct NodeConn {
+    // Only needed by a client-only store without a Jackrabbit control mesh.
+    standalone_owner: std::sync::OnceLock<String>,
     node_id: String,
     url: String,
     client: DataClient,
@@ -415,6 +429,36 @@ impl NodeConn {
 }
 
 impl Store {
+    /// Standalone client hub. Managed nodes use the mesh's work endpoint instead.
+    pub fn work_hub(&self) -> Arc<jackrabbit::work::WorkHub> {
+        assert!(
+            self.control.get().is_none(),
+            "managed nodes use the mesh work endpoint"
+        );
+        self.work_hub
+            .get_or_init(|| crate::grpc::work::new_hub(&self.work_id, &self.work_application))
+            .clone()
+    }
+
+    pub(crate) fn work_handler(&self) -> Arc<dyn jackrabbit::work::Handler> {
+        self.work_application.clone()
+    }
+
+    /// Attach the local owner service before exposing the managed node listener.
+    pub fn attach_work_service(
+        &self,
+        service: &Arc<crate::grpc::service::PunkFsService>,
+    ) -> Result<(), &'static str> {
+        self.work_application.attach(service)
+    }
+
+    /// Subscribe to hints for local and remote files opened through this store.
+    /// Match `change.recipient_handle` with `FileDescription::notification_handle`.
+    /// Lag is explicit; this is not replay.
+    pub fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<RemoteChange> {
+        self.changes.subscribe()
+    }
+
     /// Build a store over a single backing server.
     pub fn new(server_url: &str, node: FsNode) -> Result<Self, Box<dyn std::error::Error>> {
         Self::new_nodes(&[(node.node_id.clone(), server_url.to_owned())], node)
@@ -480,6 +524,19 @@ impl Store {
             .set_publisher(publisher);
     }
 
+    pub(crate) fn owner_path_hint(
+        &self,
+        ctx: &OperationContext,
+        guid: &str,
+    ) -> std::io::Result<Option<String>> {
+        self.metadata_cache
+            .lock()
+            .unwrap()
+            .try_lookup_guid(Some(ctx), self.node_id(), guid)
+            .map(|entry| entry.map(|e| e.path))
+            .map_err(std::io::Error::other)
+    }
+
     fn check_conflict(&self, path: &str) -> Result<(), StoreError> {
         if self.has_conflict(path) {
             Err(StoreError::Local(libc::EIO))
@@ -517,6 +574,14 @@ impl Store {
             .enable_all()
             .build()?;
 
+        // Legacy Store::new historically uses the owner's ID as its local ID.
+        // Its client-only hub needs a distinct identity for the work handshake.
+        let work_id = if !local_node_enabled && nodes.iter().any(|(id, _)| id == &local.node_id) {
+            format!("punkfs-client-{}", uuid::Uuid::new_v4())
+        } else {
+            local.node_id.clone()
+        };
+
         // connect_lazy doesn't fail if the server is down; the first RPC
         // connects. It needs a runtime context, hence enter().
         let conns = {
@@ -529,9 +594,13 @@ impl Store {
                         .timeout(Duration::from_secs(2))
                         .connect_lazy();
                     Ok(Arc::new(NodeConn {
+                        standalone_owner: Default::default(),
                         node_id: node_id.clone(),
                         url: url.clone(),
-                        client: PunkFsClient::with_interceptor(channel, Target::default()),
+                        client: PunkFsClient::with_interceptor(
+                            channel,
+                            Target::default().from_node(&work_id),
+                        ),
                         last_seen: Mutex::new(None),
                     }))
                 })
@@ -574,8 +643,14 @@ impl Store {
             metadata_cache.set_local_node(local.node_id.clone());
         }
 
+        let changes = tokio::sync::broadcast::channel(128).0;
+        let work_application = crate::grpc::work::Application::new(changes.clone());
         Ok(Store {
             metadata_cache: Mutex::new(metadata_cache),
+            changes,
+            work_application,
+            work_hub: Default::default(),
+            work_id,
             peer_generation: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashSet::new()),
             rt: Arc::new(rt),
@@ -738,10 +813,6 @@ impl Store {
             .map_or(Ok(()), |db| db.remember_peer(id))
     }
 
-    pub(crate) fn has_peer_at(&self, id: &str, url: &str) -> bool {
-        self.conn_for(id).is_ok_and(|peer| peer.url == url)
-    }
-
     pub(crate) fn remove_peer(&self, id: &str) {
         let mut generations = self.peer_generation.lock().unwrap();
         let mut nodes = self.nodes.write().unwrap();
@@ -763,9 +834,13 @@ impl Store {
             .timeout(Duration::from_secs(2))
             .connect_lazy();
         let conn = Arc::new(NodeConn {
+            standalone_owner: Default::default(),
             node_id: node_id.to_owned(),
             url: url.to_owned(),
-            client: PunkFsClient::with_interceptor(channel, Target::new(node_id)),
+            client: PunkFsClient::with_interceptor(
+                channel,
+                Target::new(node_id).from_node(self.node_id()),
+            ),
             last_seen: Mutex::new(None),
         });
         let mut generations = self.peer_generation.lock().unwrap();
@@ -902,6 +977,16 @@ impl Store {
         for (conn, answer) in nodes.iter().zip(answers) {
             match answer {
                 Some(Ok(resp)) => {
+                    let advertised = &resp.get_ref().owner_node;
+                    if self.control.get().is_none()
+                        && !advertised.is_empty()
+                        && (advertised.len() > 256
+                            || conn.standalone_owner.get_or_init(|| advertised.clone())
+                                != advertised)
+                    {
+                        outcomes.push((conn.node_id.clone(), ListingOutcome::Unreachable));
+                        continue;
+                    }
                     conn.touch();
                     any_answered = true;
                     let children = resp
@@ -1398,6 +1483,7 @@ impl StoreApi for Store {
             FileDescription::local(
                 local.clone(),
                 file.expect("regular file created with flags"),
+                self.changes.clone(),
             ),
         ))
     }
@@ -1419,31 +1505,65 @@ impl StoreApi for Store {
         if let Some(local) = &self.local
             && entry.node_id == self.node_id()
         {
-            let file = local.open_file(ctx, &entry.path, &entry.guid, flags)?;
-            return Ok(FileDescription::local(local.clone(), file));
+            let file = local.open_file(self, ctx, &entry.path, &entry.guid, flags)?;
+            return Ok(FileDescription::local(
+                local.clone(),
+                file,
+                self.changes.clone(),
+            ));
         }
-        self.require_reachable(ctx, &entry.path)?;
+        // The lookup already pinned (owner, GUID) for this inode. Do not look
+        // up the pathname again to choose a peer: it might now name another file.
         let conn = self.conn_for(&entry.node_id)?;
-        let mut client = conn.client.clone();
         let path = entry.path;
         let guid = entry.guid;
+        let connection = match self.control.get() {
+            Some(mesh) => {
+                let peer = mesh
+                    .transport
+                    .peer(&conn.node_id)
+                    .ok_or_else(|| StoreError::Inaccessible(conn.node_id.clone()))?;
+                self.rt.block_on(peer.work())
+            }
+            None => self.rt.block_on(
+                self.work_hub()
+                    .peer(
+                        conn.standalone_owner.get().unwrap_or(&conn.node_id),
+                        &conn.url,
+                    )
+                    .work(),
+            ),
+        }
+        .map_err(crate::grpc::work::transport_status)?;
         let response = self.rt.block_on(rpc(
-            client.open_file(ctx.request(punk_fs::OpenFileRequest {
-                path: path.clone(),
-                guid: guid.clone(),
-                flags,
-            })),
+            crate::grpc::work::call(
+                &connection,
+                ctx,
+                crate::punk_fs::WorkOp::Open,
+                &guid,
+                punk_fs::OpenFileRequest {
+                    path: path.clone(),  // locator hint only
+                    guid: String::new(), // work envelope owns the identity
+                    flags,
+                },
+            ),
             Completion::start(),
             RpcEvent::new(ctx, "open_file", self.node_id(), &conn.node_id, Some(&path))
                 .with_guid(&guid),
-            |_| None,
+            |_: &punk_fs::OpenFileResponse| None,
         ))?;
+        if response.get_ref().guid != guid {
+            return Err(StoreError::Local(libc::ESTALE));
+        }
         conn.touch();
+        let handle = response.into_inner().handle;
+        let work_open = self.work_application.hold(&connection, &guid, &handle)?;
         FileDescription::remote(
+            work_open,
+            connection,
             conn,
             self.rt.clone(),
-            self.control.get().cloned(),
-            response.into_inner().handle,
+            handle,
             self.node.node_id.clone(),
             path,
             guid,

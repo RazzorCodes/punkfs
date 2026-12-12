@@ -60,6 +60,10 @@ impl TestServer {
 
     /// Spawn a server over a tempdir it takes ownership of.
     pub fn over(root: tempfile::TempDir) -> Self {
+        Self::named(root, "test-node")
+    }
+
+    fn named(root: tempfile::TempDir, id: &str) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .expect("bind ephemeral port")
             .local_addr()
@@ -70,7 +74,7 @@ impl TestServer {
         let child = Command::new(env!("CARGO_BIN_EXE_punkfs-server"))
             .arg(root.path())
             .arg(&addr)
-            .arg("test-node")
+            .arg(id)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -244,20 +248,16 @@ pub struct TestCluster {
 impl TestCluster {
     /// Start `n` independent servers, each over its own empty backing dir.
     pub fn empty(n: usize) -> Self {
-        let servers: Vec<TestServer> = (0..n).map(|_| TestServer::empty()).collect();
-        TestCluster::from_servers(servers)
-    }
-
-    pub fn from_servers(servers: Vec<TestServer>) -> Self {
-        assert!(!servers.is_empty(), "cluster needs at least one node");
+        assert!(n > 0, "cluster needs at least one node");
+        // Work connections verify the remote identity. Give each real server
+        // the identity advertised by nodes(), not just a different map key.
+        let servers = (0..n)
+            .map(|i| TestServer::named(tempfile::tempdir().unwrap(), &format!("node-{i}")))
+            .collect();
         TestCluster { servers }
     }
 
     /// `(node_id, url)` pairs for `Store::new_nodes`.
-    ///
-    /// `TestServer` always registers as `test-node`, and node ids must be
-    /// unique, so they are qualified here; the backing dirs are what makes
-    /// the nodes distinct.
     pub fn nodes(&self) -> Vec<(String, String)> {
         self.servers
             .iter()

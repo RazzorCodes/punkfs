@@ -3,6 +3,9 @@
 //! The generated message/service bindings themselves are re-exported at the
 //! crate root as [`crate::punk_fs`].
 pub mod service;
+mod standalone_names;
+pub(crate) mod work;
+pub(crate) const CALLER: &str = "punkfs-caller-node-bin";
 
 use tonic::metadata::{Binary, MetadataValue};
 use tonic::service::Interceptor;
@@ -17,18 +20,27 @@ const TARGET: &str = "punkfs-target-node-bin";
 pub(crate) const HANDLE_PATH: &str = "/..";
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Target(Option<MetadataValue<Binary>>);
+pub(crate) struct Target(Option<MetadataValue<Binary>>, Option<MetadataValue<Binary>>);
 
 impl Target {
     pub(crate) fn new(node: &str) -> Self {
-        Self(Some(MetadataValue::from_bytes(node.as_bytes())))
+        Self(Some(MetadataValue::from_bytes(node.as_bytes())), None)
     }
 }
 
+impl Target {
+    pub(crate) fn from_node(mut self, caller: &str) -> Self {
+        self.1 = Some(MetadataValue::from_bytes(caller.as_bytes()));
+        self
+    }
+}
 impl Interceptor for Target {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
         if let Some(node) = &self.0 {
             request.metadata_mut().insert_bin(TARGET, node.clone());
+        }
+        if let Some(node) = &self.1 {
+            request.metadata_mut().insert_bin(CALLER, node.clone());
         }
         Ok(request)
     }

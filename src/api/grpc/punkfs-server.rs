@@ -35,8 +35,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // dev-shutdown feature) can stop the server cleanly. Without the
     // feature the rpc answers UNIMPLEMENTED and this arm never fires.
     let shutdown = service.clone();
+    let work = service.work_hub();
     tokio::select! {
         result = Server::builder()
+            .add_service(work.service())
             .add_service(service.grpc())
             .serve(addr) => result?,
         _ = shutdown.shutdown_signal() => {
@@ -44,5 +46,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    work.shutdown();
     Ok(())
 }

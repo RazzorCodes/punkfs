@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::{Local, NodeConn, RpcEvent, SetattrChanges, StoreError, attr_from_proto, rpc};
 use crate::core::backing::OpenFile;
 use crate::core::types::FileAttrData;
-use crate::grpc::HANDLE_PATH;
+use crate::grpc::work;
 use crate::punk_fs::{self as pb};
 use crate::telemetry::{Completion, OperationContext};
 use tokio::runtime::Runtime;
@@ -16,13 +16,14 @@ pub struct FileDescription {
 }
 
 enum Target {
-    Local(Arc<Local>, OpenFile),
+    Local(Arc<Local>, OpenFile, work::Interest),
     Remote(Remote),
 }
 
 struct Remote {
+    interest: work::WorkOpen,
     conn: Arc<NodeConn>,
-    mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
+    connection: jackrabbit::work::WorkConnection,
     rt: Arc<Runtime>,
     handle: String,
     caller_node: String,
@@ -38,13 +39,8 @@ impl Remote {
         future: impl Future<Output = Result<tonic::Response<T>, tonic::Status>>,
         bytes: impl FnOnce(&T) -> Option<u64>,
     ) -> Result<T, StoreError> {
-        if self
-            .mesh
-            .as_ref()
-            .is_some_and(|m| !m.reachable(&self.conn.node_id, &self.conn.url))
-        {
-            return Err(StoreError::Inaccessible(self.conn.node_id.clone()));
-        }
+        // A held descriptor belongs to its work generation. Loss of the
+        // independent discovery/control link must not orphan a valid release.
         let response = self.rt.block_on(rpc(
             future,
             Completion::start(),
@@ -63,25 +59,60 @@ impl Remote {
     }
 }
 
+impl Drop for Remote {
+    fn drop(&mut self) {
+        // Normal FUSE release already removed this interest and sent Release.
+        // A Store consumer can also drop its description directly.
+        if !self.interest.close() || self.connection.is_closed() {
+            return;
+        }
+        let connection = self.connection.clone();
+        let handle = self.handle.clone();
+        let guid = self.guid.clone();
+        self.rt.spawn(async move {
+            let ctx = OperationContext::new();
+            work::release_on_drop(&connection, &ctx, handle, &guid).await;
+        });
+    }
+}
+
 impl FileDescription {
+    /// Opaque identity that matches `FileChange::recipient_handle` for this open.
+    pub fn notification_handle(&self) -> &str {
+        match &self.target {
+            Target::Local(_, _, interest) => interest.handle(),
+            Target::Remote(remote) => &remote.handle,
+        }
+    }
+
     /// Owner and immutable identity captured when the file was opened.
     pub(crate) fn opened_identity(&self) -> (&str, &str, &str) {
         match &self.target {
-            Target::Local(local, file) => (local.node_id(), file.opened_path(), file.guid()),
+            Target::Local(local, file, _) => (local.node_id(), file.opened_path(), file.guid()),
             Target::Remote(remote) => (&remote.conn.node_id, &remote.path, &remote.guid),
         }
     }
 
-    pub(super) fn local(local: Arc<Local>, file: OpenFile) -> Self {
+    pub(super) fn local(
+        local: Arc<Local>,
+        file: OpenFile,
+        changes: tokio::sync::broadcast::Sender<super::RemoteChange>,
+    ) -> Self {
+        let interest =
+            local
+                .backing
+                .interests
+                .register_local(local.node_id(), file.guid(), changes);
         Self {
-            target: Target::Local(local, file),
+            target: Target::Local(local, file, interest),
         }
     }
 
     pub(super) fn remote(
+        work: crate::grpc::work::WorkOpen,
+        connection: jackrabbit::work::WorkConnection,
         conn: Arc<NodeConn>,
         rt: Arc<Runtime>,
-        mesh: Option<Arc<crate::fleet::jackrabbit::Mesh>>,
         handle: String,
         caller_node: String,
         path: String,
@@ -92,9 +123,10 @@ impl FileDescription {
         }
         Ok(Self {
             target: Target::Remote(Remote {
+                interest: work,
+                connection,
                 conn,
                 rt,
-                mesh,
                 handle,
                 caller_node,
                 path,
@@ -110,20 +142,23 @@ impl FileDescription {
         length: u32,
     ) -> Result<Vec<u8>, StoreError> {
         match &self.target {
-            Target::Local(local, file) => local.file_io(ctx, "read", file.read(offset, length)),
+            Target::Local(local, file, _) => local.file_io(ctx, "read", file.read(offset, length)),
             Target::Remote(r) => Ok(r
                 .call(
                     ctx,
                     "read_file",
-                    r.conn
-                        .client
-                        .clone()
-                        .read_file(ctx.request(pb::ReadFileRequest {
+                    crate::grpc::work::call::<_, pb::ReadFileResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Read,
+                        &r.guid,
+                        pb::ReadFileRequest {
                             offset,
                             length,
                             handle: r.handle.clone(),
-                            path: HANDLE_PATH.into(),
-                        })),
+                            path: String::new(),
+                        },
+                    ),
                     |response| Some(response.data.len() as u64),
                 )?
                 .data),
@@ -138,23 +173,33 @@ impl FileDescription {
         flags: i32,
     ) -> Result<u32, StoreError> {
         match &self.target {
-            Target::Local(local, file) => {
-                local.file_io(ctx, "write", file.write(offset, data, Some(flags)))
+            Target::Local(local, file, interest) => {
+                let n = local.file_io(ctx, "write", file.write(offset, data, Some(flags)))?;
+                if n > 0 {
+                    local
+                        .backing
+                        .interests
+                        .changed_by(ctx, file.guid(), true, interest.handle());
+                }
+                Ok(n)
             }
             Target::Remote(r) => Ok(r
                 .call(
                     ctx,
                     "write_file",
-                    r.conn
-                        .client
-                        .clone()
-                        .write_file(ctx.request(pb::WriteFileRequest {
+                    crate::grpc::work::call::<_, pb::WriteFileResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Write,
+                        &r.guid,
+                        pb::WriteFileRequest {
                             offset,
                             data: data.to_vec(),
                             flags: Some(flags),
                             handle: r.handle.clone(),
-                            path: HANDLE_PATH.into(),
-                        })),
+                            path: String::new(),
+                        },
+                    ),
                     |response| Some(response.written as u64),
                 )?
                 .written),
@@ -163,19 +208,22 @@ impl FileDescription {
 
     pub(crate) fn fsync(&self, ctx: &OperationContext, datasync: bool) -> Result<(), StoreError> {
         match &self.target {
-            Target::Local(local, file) => local.file_io(ctx, "fsync", file.fsync(datasync)),
+            Target::Local(local, file, _) => local.file_io(ctx, "fsync", file.fsync(datasync)),
             Target::Remote(r) => r
                 .call(
                     ctx,
                     "fsync_file",
-                    r.conn
-                        .client
-                        .clone()
-                        .fsync_file(ctx.request(pb::FsyncFileRequest {
+                    crate::grpc::work::call::<_, pb::FsyncFileResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Fsync,
+                        &r.guid,
+                        pb::FsyncFileRequest {
                             datasync,
                             handle: r.handle.clone(),
-                            path: HANDLE_PATH.into(),
-                        })),
+                            path: String::new(),
+                        },
+                    ),
                     |_| None,
                 )
                 .map(|_| ()),
@@ -184,18 +232,21 @@ impl FileDescription {
 
     pub(crate) fn attr(&self, ctx: &OperationContext) -> Result<FileAttrData, StoreError> {
         match &self.target {
-            Target::Local(local, file) => local.file_io(ctx, "fgetattr", file.attr()),
+            Target::Local(local, file, _) => local.file_io(ctx, "fgetattr", file.attr()),
             Target::Remote(r) => decode_attr(
                 r.call(
                     ctx,
                     "get_attr",
-                    r.conn
-                        .client
-                        .clone()
-                        .get_attr(ctx.request(pb::GetAttrRequest {
+                    crate::grpc::work::call::<_, pb::GetAttrResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Getattr,
+                        &r.guid,
+                        pb::GetAttrRequest {
                             handle: r.handle.clone(),
-                            path: HANDLE_PATH.into(),
-                        })),
+                            path: String::new(),
+                        },
+                    ),
                     |_| None,
                 )?
                 .attr,
@@ -209,15 +260,26 @@ impl FileDescription {
         c: SetattrChanges,
     ) -> Result<FileAttrData, StoreError> {
         match &self.target {
-            Target::Local(local, file) => local.file_io(ctx, "fsetattr", file.setattr(c)),
+            Target::Local(local, file, interest) => {
+                let attr = local.file_io(ctx, "fsetattr", file.setattr(c))?;
+                local.backing.interests.changed_by(
+                    ctx,
+                    file.guid(),
+                    c.size.is_some(),
+                    interest.handle(),
+                );
+                Ok(attr)
+            }
             Target::Remote(r) => decode_attr(
                 r.call(
                     ctx,
                     "set_attr",
-                    r.conn
-                        .client
-                        .clone()
-                        .set_attr(ctx.request(pb::SetAttrRequest {
+                    crate::grpc::work::call::<_, pb::SetAttrResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Setattr,
+                        &r.guid,
+                        pb::SetAttrRequest {
                             handle: r.handle.clone(),
                             mode: c.mode,
                             uid: c.uid,
@@ -227,8 +289,9 @@ impl FileDescription {
                             modified_unix: c.modified_unix,
                             accessed_nanos: c.accessed_nanos,
                             modified_nanos: c.modified_nanos,
-                            path: HANDLE_PATH.into(),
-                        })),
+                            path: String::new(),
+                        },
+                    ),
                     |_| None,
                 )?
                 .attr,
@@ -238,20 +301,28 @@ impl FileDescription {
 
     pub(crate) fn release(&self, ctx: &OperationContext) -> Result<(), StoreError> {
         match &self.target {
-            Target::Local(local, _) => local.file_io(ctx, "release", Ok(())),
-            Target::Remote(r) => r
-                .call(
+            Target::Local(local, _, interest) => {
+                interest.close();
+                local.file_io(ctx, "release", Ok(()))
+            }
+            Target::Remote(r) => {
+                r.interest.close();
+                r.call(
                     ctx,
                     "release_file",
-                    r.conn
-                        .client
-                        .clone()
-                        .release_file(ctx.request(pb::ReleaseFileRequest {
+                    crate::grpc::work::call::<_, pb::ReleaseFileResponse>(
+                        &r.connection,
+                        ctx,
+                        crate::punk_fs::WorkOp::Release,
+                        &r.guid,
+                        pb::ReleaseFileRequest {
                             handle: r.handle.clone(),
-                        })),
+                        },
+                    ),
                     |_| None,
                 )
-                .map(|_| ()),
+                .map(|_| ())
+            }
         }
     }
 }

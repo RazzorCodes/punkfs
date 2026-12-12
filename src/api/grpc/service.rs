@@ -49,13 +49,24 @@ struct ServedFile {
     _slot: OwnedSemaphorePermit,
 }
 
+struct ServedHandle {
+    opened: Arc<ServedFile>,
+    // This belongs to the handle table, not to an in-flight I/O pin.
+    _interest: Option<super::work::Interest>,
+    // None is the legacy unary token namespace; work tokens belong to one
+    // exact connection instance and cannot be used by unary callers.
+    scope: Option<(String, uuid::Uuid, String)>,
+}
+
 /// A served folder, plus the hooks `main` needs to run and stop it.
 pub struct PunkFsService {
     backing: Arc<Backing>,
-    handles: Mutex<HashMap<String, Arc<ServedFile>>>,
+    handles: Mutex<HashMap<String, ServedHandle>>,
+    standalone_work: std::sync::OnceLock<Arc<jackrabbit::work::WorkHub>>,
     handle_slots: Arc<Semaphore>,
     allow_shutdown: bool,
     catalog: Option<Arc<Store>>,
+    standalone_names: Option<Arc<Mutex<super::standalone_names::Names>>>,
     /// Set by the `Shutdown` rpc (only served with `dev-shutdown`).
     shutdown: Arc<Notify>,
     shutdown_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -88,12 +99,34 @@ impl PunkFsService {
         Arc::new(PunkFsService {
             backing,
             handles: Mutex::new(HashMap::new()),
+            standalone_work: std::sync::OnceLock::new(),
             handle_slots: Arc::new(Semaphore::new(MAX_REMOTE_OPEN_FILES)),
             allow_shutdown,
+            standalone_names: catalog.is_none().then(Default::default),
             catalog,
             shutdown: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    /// Standalone owner hub. Managed nodes must instead attach this service to
+    /// their Store's hub so the process has only one work endpoint.
+    pub fn work_hub(self: &Arc<Self>) -> Arc<jackrabbit::work::WorkHub> {
+        self.standalone_work
+            .get_or_init(|| {
+                let app = super::work::Application::new(tokio::sync::broadcast::channel(128).0);
+                app.attach(self).expect("new work application");
+                super::work::new_hub(self.backing.node_id(), &app)
+            })
+            .clone()
+    }
+
+    pub(crate) fn work_disconnected(&self, peer: &str, generation: uuid::Uuid) {
+        self.handles.lock().unwrap().retain(|_, file| {
+            file.scope
+                .as_ref()
+                .is_none_or(|(p, g, _)| p != peer || *g != generation)
+        });
     }
 
     /// Build the RPC service with a check for the intended backing node.
@@ -144,7 +177,8 @@ impl PunkFsService {
                 .lock()
                 .unwrap()
                 .get(token)
-                .cloned()
+                .filter(|handle| handle.scope == ctx.work_scope)
+                .map(|handle| handle.opened.clone())
                 .ok_or_else(|| errno_status(io::Error::from_raw_os_error(libc::ESTALE)))?;
             ctx.observe_object(
                 file.file.opened_path(),
@@ -338,6 +372,9 @@ impl PunkFsService {
                 .backing
                 .attr_for(&child_logical, &entry.path())
                 .map_err(io_status)?;
+            if let Some(names) = &self.standalone_names {
+                names.lock().unwrap().observe(&child_logical, &attr.guid);
+            }
             entries.push(DirEntry {
                 name,
                 attr: Some(to_proto_attr(&attr)),
@@ -346,7 +383,10 @@ impl PunkFsService {
 
         // Stable order so listings are reproducible and diffable.
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(context.response(ListDirectoryResponse { entries }))
+        Ok(context.response(ListDirectoryResponse {
+            entries,
+            owner_node: self.backing.node_id().into(),
+        }))
     }
 
     async fn serve_get_attr(
@@ -366,6 +406,9 @@ impl PunkFsService {
         let logical = req.path;
         let real = self.backing.entry_path(&logical).map_err(io_status)?;
         let attr = self.backing.attr_for(&logical, &real).map_err(io_status)?;
+        if let Some(names) = &self.standalone_names {
+            names.lock().unwrap().observe(&logical, &attr.guid);
+        }
         Ok(context.response(GetAttrResponse {
             attr: Some(to_proto_attr(&attr)),
         }))
@@ -399,6 +442,10 @@ impl PunkFsService {
         request: Request<OpenFileRequest>,
         context: crate::telemetry::OperationContext,
     ) -> Result<Response<OpenFileResponse>, Status> {
+        let connection = request
+            .extensions()
+            .get::<jackrabbit::work::WorkConnection>()
+            .cloned();
         let req = request.into_inner();
         let result = async {
             let slot = self
@@ -407,8 +454,21 @@ impl PunkFsService {
                 .try_acquire_owned()
                 .map_err(|_| errno_status(io::Error::from_raw_os_error(libc::ENFILE)))?;
             let backing = self.backing.clone();
+            let origin = context.clone();
+            let catalog = self.catalog.clone();
+            let names = self.standalone_names.clone();
             let opened = tokio::task::spawn_blocking(move || {
-                let file = backing.open_file(&req.path, &req.guid, req.flags)?;
+                let file = if let Some((_, _, guid)) = &origin.work_scope {
+                    backing.open_guid(guid, &req.path, req.flags, || match &catalog {
+                        Some(store) => store.owner_path_hint(&origin, guid),
+                        None => Ok(names.as_ref().and_then(|n| n.lock().unwrap().locate(guid))),
+                    })?
+                } else {
+                    backing.open_file(&req.path, &req.guid, req.flags)?
+                };
+                if req.flags & libc::O_TRUNC != 0 {
+                    backing.interests.changed(&origin, file.guid(), true);
+                }
                 Ok(ServedFile { file, _slot: slot })
             })
             .await
@@ -420,15 +480,34 @@ impl PunkFsService {
                 self.backing.node_id(),
             );
             let token = uuid::Uuid::new_v4().to_string();
-            self.handles
-                .lock()
-                .unwrap()
-                .insert(token.clone(), Arc::new(opened));
-            Ok(token)
+            // Serialize installation with disconnected cleanup. If cleanup has
+            // already run, is_closed prevents a late open from leaking its FD.
+            let mut handles = self.handles.lock().unwrap();
+            if connection.as_ref().is_some_and(|c| c.is_closed()) {
+                return Err(Status::unavailable("work connection closed during open"));
+            }
+            let interest = connection.map(|c| {
+                self.backing
+                    .interests
+                    .register_remote(c, opened.file.guid(), &token)
+            });
+            let guid = opened.file.guid().to_owned();
+            handles.insert(
+                token.clone(),
+                ServedHandle {
+                    opened: Arc::new(opened),
+                    _interest: interest,
+                    scope: context.work_scope.clone(),
+                },
+            );
+            Ok(OpenFileResponse {
+                handle: token,
+                guid,
+            })
         }
         .await;
         self.log_io(&context, "open", &result);
-        Ok(context.response(OpenFileResponse { handle: result? }))
+        Ok(context.response(result?))
     }
 
     async fn serve_release_file(
@@ -437,12 +516,24 @@ impl PunkFsService {
         context: crate::telemetry::OperationContext,
     ) -> Result<Response<ReleaseFileResponse>, Status> {
         let req = request.into_inner();
-        let opened = self.handles.lock().unwrap().remove(&req.handle);
+        let mut handles = self.handles.lock().unwrap();
+        let opened = if handles
+            .get(&req.handle)
+            .is_some_and(|file| file.scope == context.work_scope)
+        {
+            handles.remove(&req.handle)
+        } else {
+            None
+        };
         let result = opened
             .map(|f| {
-                context.observe_object(f.file.opened_path(), f.file.guid(), self.backing.node_id())
+                let file = &f.opened.file;
+                context.observe_object(file.opened_path(), file.guid(), self.backing.node_id());
+                // Unregister before releasing the handle table lock.
+                drop(f);
             })
             .ok_or_else(|| errno_status(io::Error::from_raw_os_error(libc::ESTALE)));
+        drop(handles);
         self.log_io(&context, "release", &result);
         result?;
         Ok(context.response(ReleaseFileResponse {}))
@@ -482,9 +573,18 @@ impl PunkFsService {
     ) -> Result<Response<WriteFileResponse>, Status> {
         let req = request.into_inner();
         if !req.handle.is_empty() {
+            let backing = self.backing.clone();
+            let origin = context.clone();
+            let writer = req.handle.clone();
             let written = self
                 .with_handle(&context, "write", &req.path, &req.handle, move |file| {
-                    file.write(req.offset, &req.data, req.flags)
+                    let n = file.write(req.offset, &req.data, req.flags)?;
+                    if n > 0 {
+                        backing
+                            .interests
+                            .changed_by(&origin, file.guid(), true, &writer);
+                    }
+                    Ok(n)
                 })
                 .await?;
             return Ok(context.response(WriteFileResponse { written }));
@@ -492,8 +592,7 @@ impl PunkFsService {
         let backing = self.backing.clone();
         let blocking_context = context.clone();
         let written = tokio::task::spawn_blocking(move || -> io::Result<u32> {
-            let _context = blocking_context;
-            backing.write(&req.path, req.offset, &req.data)
+            backing.write(&blocking_context, &req.path, req.offset, &req.data)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))
@@ -546,9 +645,19 @@ impl PunkFsService {
                 accessed_nanos: req.accessed_nanos,
                 modified_nanos: req.modified_nanos,
             };
+            let backing = self.backing.clone();
+            let origin = context.clone();
+            let writer = req.handle.clone();
             let attr = self
                 .with_handle(&context, "fsetattr", &req.path, &req.handle, move |file| {
-                    file.setattr(changes)
+                    let attr = file.setattr(changes)?;
+                    backing.interests.changed_by(
+                        &origin,
+                        file.guid(),
+                        changes.size.is_some(),
+                        &writer,
+                    );
+                    Ok(attr)
                 })
                 .await?;
             return Ok(context.response(SetAttrResponse {
@@ -604,6 +713,9 @@ impl PunkFsService {
                 .backing
                 .attr_for(&req.path, &entry)
                 .map_err(io_status)?;
+            self.backing
+                .interests
+                .changed(&context, &attr.guid, req.size.is_some());
             Ok::<_, Status>(SetAttrResponse {
                 attr: Some(to_proto_attr(&attr)),
             })
@@ -653,6 +765,11 @@ impl PunkFsService {
             .and_then(|path| {
                 xattr::set(&path, &req.name, &req.value, req.flags).map_err(errno_status)
             });
+        if result.is_ok()
+            && let Some(g) = self.backing.watched_guid(&req.path)
+        {
+            self.backing.interests.changed(&ctx, &g, false);
+        }
         self.log_io(&ctx, "setxattr", &result);
         result?;
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: vec![] }))
@@ -668,6 +785,11 @@ impl PunkFsService {
             .entry_path(&req.path)
             .map_err(io_status)
             .and_then(|path| xattr::remove(&path, &req.name).map_err(errno_status));
+        if result.is_ok()
+            && let Some(g) = self.backing.watched_guid(&req.path)
+        {
+            self.backing.interests.changed(&ctx, &g, false);
+        }
         self.log_io(&ctx, "removexattr", &result);
         result?;
         Ok(ctx.response(crate::punk_fs::XattrResponse { value: vec![] }))
@@ -710,7 +832,14 @@ impl PunkFsService {
             .backing
             .entry_path(&request.get_ref().path)
             .map_err(io_status)?;
+        let guid = self.backing.watched_guid(&request.get_ref().path);
         tokio::fs::remove_file(&real).await.map_err(io_status)?;
+        if let Some(names) = &self.standalone_names {
+            names.lock().unwrap().remove(&request.get_ref().path);
+        }
+        if let Some(g) = guid {
+            self.backing.interests.changed(&context, &g, false);
+        }
         if let Some(store) = &self.catalog {
             store
                 .remove_local_in(&context, &request.get_ref().path)
@@ -730,6 +859,9 @@ impl PunkFsService {
         // std/tokio refuse a non-empty directory, which is the behaviour
         // `rmdir` needs; the message is what the client turns into ENOTEMPTY.
         tokio::fs::remove_dir(&real).await.map_err(io_status)?;
+        if let Some(names) = &self.standalone_names {
+            names.lock().unwrap().remove(&request.get_ref().path);
+        }
         if let Some(store) = &self.catalog {
             store
                 .remove_local_in(&context, &request.get_ref().path)
@@ -764,6 +896,10 @@ impl PunkFsService {
                         }
                     })?;
             }
+            let guids = [
+                self.backing.watched_guid(&req.old_path),
+                self.backing.watched_guid(&req.new_path),
+            ];
             let from = self.backing.entry_path(&req.old_path).map_err(io_status)?;
             let to = self.backing.entry_path(&req.new_path).map_err(io_status)?;
             let from = std::ffi::CString::new(from.as_os_str().as_encoded_bytes())
@@ -781,6 +917,16 @@ impl PunkFsService {
             } != 0
             {
                 return Err(io_status(io::Error::last_os_error()));
+            }
+            if let Some(names) = &self.standalone_names {
+                names.lock().unwrap().renamed(
+                    req.old_path.as_ref(),
+                    req.new_path.as_ref(),
+                    req.flags & libc::RENAME_EXCHANGE != 0,
+                );
+            }
+            for g in guids.iter().flatten() {
+                self.backing.interests.changed(&context, g, false);
             }
             if let Some(store) = &self.catalog {
                 store

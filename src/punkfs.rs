@@ -131,10 +131,6 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let peers: fleet::enrollment::Peers = Arc::new(std::sync::RwLock::new(
-        config.peers.iter().cloned().collect(),
-    ));
-    let found: fleet::enrollment::Found = Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut state = config
         .db_path
         .clone()
@@ -144,8 +140,15 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     let mesh = fleet::jackrabbit::Mesh::new(
         actual_addr,
         std::path::Path::new(&state),
-        peers.clone(),
-        found.clone(),
+        &config.peers,
+        known_peers.into_iter().collect(),
+        discover.then(|| {
+            ::jackrabbit::AvahiSettings::new(
+                "_punkfs._tcp",
+                config.discovery_interface.clone(),
+                config.discovery_timeout,
+            )
+        }),
         backing.clone(),
         &store,
     )?;
@@ -156,7 +159,7 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
     let (publisher, changes) = peer::notifications(backing.clone());
     store.set_local_publisher(publisher);
     runtime.spawn(mesh.clone().updates(changes));
-    runtime.spawn(mesh.clone().dial());
+    let transport = mesh.transport.clone();
     let session = PunkFs::mount(
         &config.mountpoint,
         MountOptions {
@@ -166,29 +169,19 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         },
     )?;
     let service = PunkFsService::from_backing_with_catalog(backing, false, Some(store.clone()));
+    store.attach_work_service(&service)?;
+    let work_service = mesh.transport.work_service()?;
     let mut server = runtime.spawn(async move {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         Server::builder()
             .concurrency_limit_per_connection(32)
+            .add_service(work_service)
             .add_service(service.grpc())
-            .serve_with_incoming_shutdown(mesh.serve(listener), async {
+            .serve_with_incoming_shutdown(mesh.transport.serve(listener), async {
                 let _ = shutdown_rx.await;
             })
             .await
             .map_err(std::io::Error::other)
-    });
-    let discovery = discover.then(|| {
-        fleet::enrollment::start(
-            config.node_id.clone(),
-            actual_addr,
-            config.discovery_interface.clone(),
-            config.discovery_timeout,
-            store.clone(),
-            peers,
-            config.peers.iter().cloned().collect(),
-            found,
-            known_peers,
-        )
     });
     lifecycle(Severity::Info, "node started", &config.node_id);
     println!(
@@ -224,9 +217,7 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         "node stopping",
         &config.node_id,
     );
-    if let Some(discovery) = &discovery {
-        discovery.stop();
-    }
+    transport.quiesce();
     let _ = shutdown_tx.send(());
     // Keep the runtime alive while FUSE and the server drain.
     let (unmount_tx, unmount_rx) = std::sync::mpsc::sync_channel(1);
@@ -237,7 +228,7 @@ fn run_inner(config: NodeConfig) -> Result<(), Box<dyn Error>> {
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| std::io::Error::other("FUSE unmount did not finish within 5 seconds"))
         .and_then(|result| result);
-    drop(discovery);
+    transport.shutdown();
     let server_result =
         if server_observed {
             None

@@ -391,7 +391,7 @@ impl MetadataCache {
         self.try_lookup_guid(None, owner, guid).ok().flatten()
     }
 
-    fn try_lookup_guid(
+    pub(crate) fn try_lookup_guid(
         &mut self,
         ctx: Option<&OperationContext>,
         owner: &str,

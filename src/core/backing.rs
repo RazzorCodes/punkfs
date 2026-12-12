@@ -133,6 +133,7 @@ impl OpenFile {
 }
 
 pub(crate) struct Backing {
+    pub(crate) interests: crate::grpc::work::Interests,
     root: File,
     node_id: String,
     guid_lock: std::sync::Mutex<()>,
@@ -146,11 +147,19 @@ impl Backing {
         }
         Ok(Self {
             root,
+            interests: Default::default(),
             node_id: node_id.into(),
             guid_lock: std::sync::Mutex::new(()),
         })
     }
 
+    pub(crate) fn watched_guid(&self, logical: &str) -> Option<String> {
+        if !self.interests.active() {
+            return None;
+        }
+        let path = self.existing(logical).ok()?;
+        guid_xattr(&path, true)
+    }
     pub(crate) fn node_id(&self) -> &str {
         &self.node_id
     }
@@ -331,7 +340,48 @@ impl Backing {
     }
 
     pub(crate) fn open_file(&self, logical: &str, guid: &str, flags: i32) -> io::Result<OpenFile> {
-        let flags = Self::file_flags(flags)?;
+        let pinned = self.pin_guid(logical, guid, true)?;
+        Self::open_pinned(pinned, logical, guid, flags)
+    }
+
+    /// A name can locate a candidate but never identify it. On a stale hint,
+    /// consult the owner's GUID index, then pin and verify the new candidate.
+    /// Never retry an open that may already have mutated the file.
+    pub(crate) fn open_guid(
+        &self,
+        guid: &str,
+        hint: &str,
+        flags: i32,
+        locate: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> io::Result<OpenFile> {
+        let stale = || io::Error::from_raw_os_error(libc::ESTALE);
+        if uuid::Uuid::parse_str(guid).is_err() {
+            return Err(stale());
+        }
+        let hinted = if hint.is_empty() {
+            Err(stale())
+        } else {
+            self.pin_guid(hint, guid, false)
+        };
+        match hinted {
+            Ok(pinned) => Self::open_pinned(pinned, hint, guid, flags),
+            Err(first) => {
+                let current = locate()?.ok_or_else(stale)?;
+                if current == hint {
+                    return Err(first);
+                }
+                let pinned = self.pin_guid(&current, guid, false)?;
+                Self::open_pinned(pinned, &current, guid, flags)
+            }
+        }
+    }
+
+    fn pin_guid(
+        &self,
+        logical: &str,
+        guid: &str,
+        allow_legacy_path_id: bool,
+    ) -> io::Result<SafePath> {
         // Pin first so a replacement cannot be opened (or truncated) between
         // identity validation and opening the file with the requested access.
         let pinned = self.existing(logical)?;
@@ -343,11 +393,22 @@ impl Backing {
                 libc::EINVAL
             }));
         }
-        let actual =
-            guid_xattr(&pinned.path, true).unwrap_or_else(|| derived_guid(&self.node_id, logical));
+        let actual = guid_xattr(&pinned.path, true)
+            .or_else(|| allow_legacy_path_id.then(|| derived_guid(&self.node_id, logical)))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ESTALE))?;
         if actual != guid {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
+        Ok(pinned)
+    }
+
+    fn open_pinned(
+        pinned: SafePath,
+        logical: &str,
+        guid: &str,
+        flags: i32,
+    ) -> io::Result<OpenFile> {
+        let flags = Self::file_flags(flags)?;
         let path = std::ffi::CString::new(pinned.path.as_os_str().as_encoded_bytes())
             .expect("proc descriptor path");
         let fd = unsafe { libc::open(path.as_ptr(), flags) };
@@ -358,7 +419,7 @@ impl Backing {
             file: unsafe { File::from_raw_fd(fd) },
             write_lock: Mutex::new(()),
             opened_path: logical.into(),
-            guid: actual,
+            guid: guid.into(),
         })
     }
 
@@ -370,7 +431,13 @@ impl Backing {
         Ok(data)
     }
 
-    pub(crate) fn write(&self, logical: &str, offset: u64, data: &[u8]) -> io::Result<u32> {
+    pub(crate) fn write(
+        &self,
+        ctx: &crate::telemetry::OperationContext,
+        logical: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<u32> {
         let file = self.open_relative(Self::relative(logical)?, libc::O_WRONLY)?;
         let mut written = 0usize;
         while written < data.len() {
@@ -382,6 +449,13 @@ impl Backing {
                 Ok(count) => written += count,
                 Err(_) if written > 0 => break,
                 Err(err) => return Err(err),
+            }
+        }
+        if written > 0 && self.interests.active() {
+            // Identify the descriptor actually written, never its possibly replaced pathname.
+            let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+            if let Some(g) = guid_xattr(&pinned, true) {
+                self.interests.changed(ctx, &g, true);
             }
         }
         u32::try_from(written).map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))
@@ -606,7 +680,12 @@ mod tests {
             );
             assert_eq!(
                 backing
-                    .write(path, 0, b"changed")
+                    .write(
+                        &crate::telemetry::OperationContext::new(),
+                        path,
+                        0,
+                        b"changed"
+                    )
                     .unwrap_err()
                     .raw_os_error(),
                 Some(libc::ELOOP)

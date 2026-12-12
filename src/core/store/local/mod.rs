@@ -23,7 +23,7 @@ mod meta;
 mod misc;
 
 pub(crate) struct Local {
-    backing: Arc<Backing>,
+    pub(super) backing: Arc<Backing>,
     mutation: Mutex<()>,
     publisher: Mutex<Option<crate::fleet::peer::Publisher>>,
 }
@@ -329,12 +329,22 @@ impl Local {
 
     pub(super) fn open_file(
         &self,
+        store: &Store,
         ctx: &OperationContext,
         path: &str,
         guid: &str,
         flags: i32,
     ) -> Result<crate::core::backing::OpenFile, StoreError> {
-        self.file_io(ctx, "open", self.backing.open_file(path, guid, flags))
+        let file = self.file_io(
+            ctx,
+            "open",
+            self.backing
+                .open_guid(guid, path, flags, || store.owner_path_hint(ctx, guid)),
+        )?;
+        if flags & libc::O_TRUNC != 0 {
+            self.backing.interests.changed(ctx, file.guid(), true);
+        }
+        Ok(file)
     }
 
     pub(super) fn read(
@@ -361,7 +371,7 @@ impl Local {
         self.logged(
             ctx,
             "write",
-            self.backing.write(path, offset, data).map_err(error),
+            self.backing.write(ctx, path, offset, data).map_err(error),
         )
     }
 
@@ -390,6 +400,12 @@ impl Local {
             .entry_path(path)
             .map_err(error)
             .and_then(|real| f(&real).map_err(error));
+        if result.is_ok()
+            && matches!(op, "setxattr" | "removexattr")
+            && let Some(g) = self.backing.watched_guid(path)
+        {
+            self.backing.interests.changed(ctx, &g, false);
+        }
         self.logged(ctx, op, result)
     }
 
@@ -460,7 +476,11 @@ impl Local {
         let _guard = self.mutation.lock().unwrap();
         let result = (|| {
             meta::setattr(&self.backing.existing(path).map_err(error)?, changes)?;
-            self.refresh_entry(store, ctx, path)
+            let attr = self.refresh_entry(store, ctx, path)?;
+            self.backing
+                .interests
+                .changed(ctx, &attr.guid, changes.size.is_some());
+            Ok(attr)
         })();
         self.logged(ctx, "setattr", result)
     }
@@ -491,7 +511,11 @@ impl Local {
     ) -> Result<(), StoreError> {
         let _guard = self.mutation.lock().unwrap();
         let result = (|| {
+            let guid = self.backing.watched_guid(path);
             fs::remove_file(self.backing.entry_path(path).map_err(error)?).map_err(error)?;
+            if let Some(g) = guid {
+                self.backing.interests.changed(ctx, &g, false);
+            }
             store.remove_local_in(ctx, path)
         })();
         self.logged(ctx, "unlink", result)
@@ -522,11 +546,18 @@ impl Local {
         let _guard = self.mutation.lock().unwrap();
         let result = (|| {
             self.ensure_parents(new)?;
+            let guids = [
+                self.backing.watched_guid(old),
+                self.backing.watched_guid(new),
+            ];
             meta::rename(
                 &self.backing.entry_path(old).map_err(error)?,
                 &self.backing.entry_path(new).map_err(error)?,
                 flags,
             )?;
+            for g in guids.iter().flatten() {
+                self.backing.interests.changed(ctx, g, false);
+            }
             store.update_local_rename_in(ctx, old, new, flags)
         })();
         self.logged(ctx, "rename", result)

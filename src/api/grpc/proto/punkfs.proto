@@ -12,6 +12,44 @@ package punk_fs;
 // This iteration serves the read/write path against a single backing
 // folder on one machine. Remote namespace creation is absent: combined
 // nodes create entries on the node whose merged mount receives the request.
+// File change hints use the generic Jackrabbit work notification lane.
+enum WorkOp {
+  WORK_OP_UNSPECIFIED = 0;
+  OPEN = 1;
+  READ = 2;
+  WRITE = 3;
+  RELEASE = 4;
+  FSYNC = 5;
+  GETATTR = 6;
+  SETATTR = 7;
+}
+// Application envelopes carried as opaque bytes by Jackrabbit. Reuse the
+// corresponding filesystem request/response types, including errno and counts.
+message WorkRequest {
+  WorkOp operation = 1;
+  bytes payload = 2;
+  string correlation_id = 3;
+  optional string actor_node = 4;
+  optional uint32 actor_uid = 5;
+  optional uint32 actor_gid = 6;
+  // Object identity on every work operation. A handle selects an independent
+  // open of this GUID; a pathname is never an alternative identity.
+  string guid = 7;
+}
+message WorkResponse {
+  bytes payload = 1;
+  int32 code = 2;
+  string message = 3;
+  optional int32 errno = 4;
+}
+message FileChange {
+  string guid = 1;
+  bool data_changed = 2; // data changes may also change size/timestamps
+  bool metadata_changed = 3;
+  string correlation_id = 4;
+  string recipient_handle = 5; // one hint for this open, never the writer's handle
+  optional string writer_node = 6; // absent for an unattributed operation
+}
 service PunkFs {
   // Directory contents, including the guid/attrs of each child.
   rpc ListDirectory(ListDirectoryRequest) returns (ListDirectoryResponse);
@@ -123,6 +161,9 @@ message ListDirectoryRequest {
 }
 
 message ListDirectoryResponse {
+  // Legacy client-only configurations can name an endpoint by an alias. Pin
+  // its real owner ID for work handshakes without an extra discovery RPC.
+  string owner_node = 2;
   repeated DirEntry entries = 1;
 }
 
@@ -154,7 +195,7 @@ message OpenFileRequest {
   string guid = 2;
   int32 flags = 3;
 }
-message OpenFileResponse { string handle = 1; }
+message OpenFileResponse { string handle = 1; string guid = 2; }
 message ReleaseFileRequest { string handle = 1; }
 message ReleaseFileResponse {}
 

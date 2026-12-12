@@ -18,6 +18,40 @@ fn addresses(n: usize) -> Vec<SocketAddr> {
     listeners.iter().map(|s| s.local_addr().unwrap()).collect()
 }
 
+#[test]
+fn cached_open_truncates_the_moved_guid_not_the_replacement_name() {
+    use punkfs::{FsNode, Store, store::StoreApi};
+    if !require_fuse() {
+        return;
+    }
+    let addr = addresses(1)[0];
+    let owner = Node::start("owner", addr, &[], "name");
+    let opener = Store::new_nodes(
+        &[("owner".into(), format!("http://{addr}"))],
+        FsNode {
+            node_id: "client".into(),
+        },
+    )
+    .unwrap();
+    let ctx = OperationContext::new();
+    let inode = opener
+        .list_in(&ctx, "/")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.name == "name")
+        .unwrap()
+        .inode;
+    // Deliberately retain the lookup, as a FUSE client can between LOOKUP and
+    // OPEN. The managed owner has a catalog; the caller's path hint is stale.
+    fs::rename(owner.path().join("name"), owner.path().join("moved")).unwrap();
+    fs::write(owner.path().join("name"), b"replacement").unwrap();
+    let _opened = opener
+        .open_file_in(&ctx, inode, libc::O_WRONLY | libc::O_TRUNC)
+        .unwrap();
+    assert!(fs::read(owner.raw("moved")).unwrap().is_empty());
+    assert_eq!(fs::read(owner.raw("name")).unwrap(), b"replacement");
+}
+
 struct Node {
     child: Child,
     root: tempfile::TempDir,

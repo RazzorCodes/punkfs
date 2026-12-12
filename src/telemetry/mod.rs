@@ -58,6 +58,9 @@ impl std::str::FromStr for Severity {
 pub struct OperationContext {
     id: Uuid,
     actor: Option<Actor>,
+    pub(crate) caller_node: Option<Arc<str>>,
+    // Internal request extension only: never accepted from public gRPC metadata.
+    pub(crate) work_scope: Option<(String, Uuid, String)>,
     // Local only. Shared by helper calls belonging to one enabled ingress operation.
     subject: Option<Arc<Subject>>,
 }
@@ -113,6 +116,8 @@ impl OperationContext {
         Self {
             id: Uuid::new_v4(),
             actor: None,
+            caller_node: None,
+            work_scope: None,
             subject: None,
         }
     }
@@ -121,6 +126,8 @@ impl OperationContext {
         Self {
             id: Uuid::new_v4(),
             subject: None,
+            caller_node: None,
+            work_scope: None,
             actor: Some(Actor {
                 node: node.into(),
                 uid,
@@ -175,18 +182,81 @@ impl OperationContext {
     /// Validate remote metadata, or create a new identity for a direct client.
     pub fn from_request<T>(request: &Request<T>) -> Result<Self, Status> {
         let mut values = request.metadata().get_all(CORRELATION_HEADER).iter();
-        let Some(value) = values.next() else {
-            return Ok(Self::new());
+        let mut ctx = match values.next() {
+            Some(value) => {
+                if values.next().is_some() {
+                    return Err(Status::invalid_argument("duplicate correlation id"));
+                }
+                Self::from_id(
+                    value
+                        .to_str()
+                        .map_err(|_| Status::invalid_argument("invalid correlation id"))?,
+                )?
+            }
+            None => Self::new(),
         };
-        if values.next().is_some() {
-            return Err(Status::invalid_argument("duplicate correlation id"));
-        }
-        let text = value
-            .to_str()
-            .map_err(|_| Status::invalid_argument("invalid correlation id"))?;
-        let mut ctx = Self::from_id(text)?;
         // Ignore incomplete/malformed diagnostic credentials. Never fail I/O on their account.
         ctx.actor = Actor::from_metadata(request.metadata());
+        ctx.caller_node = request
+            .metadata()
+            .get_bin(crate::grpc::CALLER)
+            .filter(|v| v.as_encoded_bytes().len() <= MAX_NODE_BYTES.div_ceil(3) * 4)
+            .and_then(|v| v.to_bytes().ok())
+            .and_then(|b| {
+                std::str::from_utf8(&b)
+                    .ok()
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_NODE_BYTES)
+                    .map(Arc::from)
+            });
+        if let Some(connection) = request
+            .extensions()
+            .get::<jackrabbit::work::WorkConnection>()
+        {
+            ctx.caller_node = Some(connection.peer_id().into());
+            let guid = request
+                .extensions()
+                .get::<crate::grpc::work::WorkGuid>()
+                .ok_or_else(|| Status::invalid_argument("missing work GUID"))?;
+            ctx.work_scope = Some((
+                connection.peer_id().to_owned(),
+                connection.generation(),
+                guid.0.clone(),
+            ));
+        }
+        Ok(ctx)
+    }
+
+    pub(crate) fn origin_node(&self) -> Option<&str> {
+        self.caller_node
+            .as_deref()
+            .or_else(|| self.actor.as_ref().map(|a| a.node.as_ref()))
+    }
+
+    pub(crate) fn work_actor(&self) -> (Option<String>, Option<u32>, Option<u32>) {
+        match &self.actor {
+            Some(a) => (Some(a.node.to_string()), Some(a.uid), Some(a.gid)),
+            None => (None, None, None),
+        }
+    }
+
+    pub(crate) fn from_work(
+        id: &str,
+        node: Option<String>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        peer: &str,
+    ) -> Result<Self, Status> {
+        let mut ctx = Self::from_id(id)?;
+        if let (Some(node), Some(uid), Some(gid)) = (node, uid, gid) {
+            if !node.is_empty() && node.len() <= MAX_NODE_BYTES {
+                ctx.actor = Some(Actor {
+                    node: node.into(),
+                    uid,
+                    gid,
+                });
+            }
+        }
+        ctx.caller_node = Some(peer.into());
         Ok(ctx)
     }
 
@@ -204,6 +274,8 @@ impl OperationContext {
         }
         Ok(Self {
             id,
+            caller_node: None,
+            work_scope: None,
             actor: None,
             subject: None,
         })

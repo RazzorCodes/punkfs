@@ -1,0 +1,49 @@
+syntax = "proto3";
+package jackrabbit.work.v1;
+
+service WorkTransport {
+  rpc Io(stream Frame) returns (stream Frame);
+  rpc Notifications(stream Frame) returns (stream Frame);
+}
+
+message Frame {
+  oneof body {
+    Open open = 1;
+    Control control = 2;
+    Request request = 3;
+    Reply reply = 4;
+    bytes notification = 5;
+  }
+}
+
+message Open {
+  string node = 1;
+  string peer = 2;
+  bytes generation = 3;
+}
+
+enum Control {
+  CONTROL_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  COMMIT = 2;
+  READY = 3;
+  HEARTBEAT = 4;
+}
+
+message Request {
+  uint64 id = 1;
+  bytes payload = 2;
+}
+
+message Reply {
+  uint64 id = 1;
+  bytes payload = 2;
+  ReplyCode code = 3;
+}
+
+enum ReplyCode {
+  OK = 0;
+  BUSY = 1;
+  TIMEOUT = 2;
+  PAYLOAD_TOO_LARGE = 3;
+}
