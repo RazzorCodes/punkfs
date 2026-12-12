@@ -21,18 +21,60 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 const ASK: &str = "punkfs.exists";
 const UPDATE: &str = "punkfs.update";
+const MODIFIED: &str = "punkfs.modified";
+const HEARTBEAT: &str = "punkfs.heartbeat";
+const MAX_PENDING: usize = 512;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Modified {
+    guid: String,
+    operation: String,
+}
+enum CatalogHint {
+    Created {
+        owner: String,
+        path: String,
+        ctx: OperationContext,
+    },
+    Modified {
+        owner: String,
+        items: Vec<Modified>,
+    },
+}
+
+fn jitter(base_ms: u64, percent: u64) -> Duration {
+    let random = uuid::Uuid::new_v4().as_u128() as u64;
+    let spread = base_ms * percent / 100;
+    Duration::from_millis(base_ms - spread + random % (2 * spread + 1))
+}
+
+// Private scheduler bounds cannot be observed deterministically through an
+// external process; real message delivery is exercised by the blackbox suite.
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    #[test]
+    fn jitter_stays_within_the_requested_ranges() {
+        for _ in 0..10_000 {
+            assert!((750..=1250).contains(&jitter(1000, 25).as_millis()));
+            assert!((48_000..=72_000).contains(&jitter(60_000, 20).as_millis()));
+        }
+    }
+}
 const ENROLL: &str = "punkfs.enroll";
 const DEADLINE: Duration = Duration::from_secs(3);
 type Answers = Mutex<HashMap<String, mpsc::Sender<(String, bool)>>>;
 pub(crate) struct Mesh {
     pub transport: Arc<PeerMesh>,
     app: Arc<Application>,
+    refresh: Mutex<Option<mpsc::Receiver<CatalogHint>>>,
 }
 struct Application {
     backing: Arc<Backing>,
     store: Weak<Store>,
     claims: Mutex<HashSet<String>>,
     answers: Answers,
+    refresh: mpsc::Sender<CatalogHint>,
 }
 impl MeshHandler for Application {
     fn registered(&self, id: &str, url: &str, alias: Option<&str>) -> io::Result<()> {
@@ -113,13 +155,44 @@ impl Application {
     ) {
         peer::log(ctx, severity, op, msg, self.backing.node_id(), id)
     }
+    fn refresh(&self, ctx: &OperationContext, hint: CatalogHint) {
+        if self.refresh.try_send(hint).is_err() {
+            self.event(
+                ctx,
+                UPDATE,
+                "catalog refresh queue full",
+                None,
+                Severity::Warning,
+            );
+        }
+    }
     async fn receive_message(&self, id: &str, message: Arc<Message>, respond: Responder) {
+        // Application heartbeat carries no state and is deliberately ignored.
+        if message.kind == HEARTBEAT {
+            return;
+        }
         let Some(ctx) = message
             .label("operation")
             .and_then(|value| OperationContext::from_id(value).ok())
         else {
             return;
         };
+        if message.kind == MODIFIED {
+            let Ok(items) = serde_json::from_slice::<Vec<Modified>>(&message.payload) else {
+                return;
+            };
+            if items.len() > MAX_PENDING {
+                return;
+            }
+            self.refresh(
+                &ctx,
+                CatalogHint::Modified {
+                    owner: id.to_owned(),
+                    items,
+                },
+            );
+            return;
+        }
         let Ok(path) = std::str::from_utf8(&message.payload) else {
             return;
         };
@@ -128,10 +201,15 @@ impl Application {
         }
         match message.kind.as_str() {
             UPDATE => {
-                if let Some(store) = self.store.upgrade() {
-                    store.peer_changed(id, path);
-                    self.event(&ctx, UPDATE, "hint received", Some(id), Severity::Debug);
-                }
+                self.refresh(
+                    &ctx,
+                    CatalogHint::Created {
+                        owner: id.to_owned(),
+                        path: path.to_owned(),
+                        ctx: ctx.clone(),
+                    },
+                );
+                self.event(&ctx, UPDATE, "hint received", Some(id), Severity::Debug);
             }
             ASK => {
                 let claimed = self.claims.lock().unwrap().contains(path);
@@ -175,11 +253,13 @@ impl Mesh {
         backing: Arc<Backing>,
         store: &Arc<Store>,
     ) -> io::Result<Arc<Self>> {
+        let (refresh_tx, refresh_rx) = mpsc::channel(256);
         let app = Arc::new(Application {
             backing,
             store: Arc::downgrade(store),
             claims: Default::default(),
             answers: Default::default(),
+            refresh: refresh_tx,
         });
         let static_peers = peers
             .iter()
@@ -205,7 +285,10 @@ impl Mesh {
             .collect::<io::Result<Vec<_>>>()?;
         let transport = PeerMesh::new_with_work(
             MeshSettings {
-                local: Peer::new(app.backing.node_id(), [ASK, UPDATE, ENROLL]),
+                local: Peer::new(
+                    app.backing.node_id(),
+                    [ASK, UPDATE, MODIFIED, HEARTBEAT, ENROLL],
+                ),
                 listen,
                 enrollment_kind: ENROLL.into(),
                 static_peers,
@@ -216,7 +299,11 @@ impl Mesh {
             app.clone(),
             store.work_handler(),
         )?;
-        Ok(Arc::new(Self { app, transport }))
+        Ok(Arc::new(Self {
+            app,
+            transport,
+            refresh: Mutex::new(Some(refresh_rx)),
+        }))
     }
     pub(crate) fn reachable(&self, id: &str, url: &str) -> bool {
         self.transport.reachable(id, url)
@@ -288,27 +375,167 @@ impl Mesh {
         }
     }
 
-    pub async fn updates(self: Arc<Self>, mut input: mpsc::Receiver<(OperationContext, String)>) {
-        while let Some((ctx, path)) = input.recv().await {
-            let mut publication =
-                self.transport
-                    .publish(self.message(&ctx, UPDATE, path.into_bytes()));
-            let ids: Vec<_> = publication.recipients().map(str::to_owned).collect();
+    pub async fn updates(self: Arc<Self>, mut input: mpsc::Receiver<peer::Notification>) {
+        let mut refresh = self
+            .refresh
+            .lock()
+            .unwrap()
+            .take()
+            .expect("refresh worker started once");
+        let weak_app = Arc::downgrade(&self.app);
+        tokio::spawn(async move {
+            while let Some(hint) = refresh.recv().await {
+                let Some(app) = weak_app.upgrade() else { break };
+                let Some(store) = app.store.upgrade() else {
+                    break;
+                };
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut directories = HashMap::new();
+                    match hint {
+                        CatalogHint::Created { owner, path, ctx } => {
+                            store.peer_changed(&owner, &path);
+                            let parent = path
+                                .rsplit_once('/')
+                                .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+                                .unwrap_or("/");
+                            directories.insert(parent.to_owned(), ctx);
+                        }
+                        CatalogHint::Modified { owner, items } => {
+                            for item in items {
+                                if uuid::Uuid::parse_str(&item.guid).is_ok()
+                                    && let Ok(ctx) = OperationContext::from_id(&item.operation)
+                                {
+                                    if let Some(dir) = store.peer_modified(&ctx, &owner, &item.guid)
+                                    {
+                                        directories.insert(dir, ctx.clone());
+                                    }
+                                    app.event(
+                                        &ctx,
+                                        MODIFIED,
+                                        "modification hint received",
+                                        Some(&owner),
+                                        Severity::Debug,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for (dir, ctx) in directories {
+                        if store.refresh_peer_directory(&ctx, &dir).is_ok() {
+                            app.event(
+                                &ctx,
+                                UPDATE,
+                                "catalog hint reconciled",
+                                None,
+                                Severity::Debug,
+                            );
+                        } else {
+                            app.event(
+                                &ctx,
+                                UPDATE,
+                                "catalog hint reconciliation failed",
+                                None,
+                                Severity::Warning,
+                            );
+                        }
+                    }
+                })
+                .await;
+                if result.is_err() {
+                    if let Some(app) = weak_app.upgrade() {
+                        app.event(
+                            &OperationContext::new(),
+                            UPDATE,
+                            "catalog worker failed",
+                            None,
+                            Severity::Warning,
+                        );
+                    }
+                }
+            }
+        });
+        let observers = Arc::new(tokio::sync::Semaphore::new(64));
+        let mut pending: HashMap<String, OperationContext> = HashMap::new();
+        let modification_timer = tokio::time::sleep(jitter(1000, 25));
+        let heartbeat_timer = tokio::time::sleep(jitter(60_000, 20));
+        tokio::pin!(modification_timer, heartbeat_timer);
+        loop {
+            tokio::select! {
+                event = input.recv() => match event {
+                    Some(peer::Notification::Created(ctx, path)) => {
+                        self.offer(&ctx, UPDATE, path.into_bytes(), &observers);
+                    }
+                    Some(peer::Notification::Modified(ctx, guid)) => {
+                        if pending.contains_key(&guid) || pending.len() < MAX_PENDING {
+                            pending.insert(guid, ctx);
+                        } else {
+                            self.app.event(&ctx, MODIFIED, "modification batch full", None, Severity::Warning);
+                        }
+                    }
+                    None => break,
+                },
+                _ = &mut modification_timer => {
+                    if !pending.is_empty() {
+                        let items: Vec<_> = pending.drain().map(|(guid, ctx)| Modified { guid, operation: ctx.id().to_string() }).collect();
+                        let ctx = OperationContext::new();
+                        match serde_json::to_vec(&items) {
+                            Ok(data) => self.offer(&ctx, MODIFIED, data, &observers),
+                            Err(_) => self.app.event(&ctx, MODIFIED, "batch encoding failed", None, Severity::Warning),
+                        }
+                    }
+                    modification_timer.as_mut().reset(tokio::time::Instant::now() + jitter(1000, 25));
+                }
+                _ = &mut heartbeat_timer => {
+                    let ctx = OperationContext::new();
+                    self.offer(&ctx, HEARTBEAT, Vec::new(), &observers);
+                    heartbeat_timer.as_mut().reset(tokio::time::Instant::now() + jitter(60_000, 20));
+                }
+            }
+        }
+    }
+
+    fn offer(
+        &self,
+        ctx: &OperationContext,
+        kind: &'static str,
+        data: Vec<u8>,
+        observers: &Arc<tokio::sync::Semaphore>,
+    ) {
+        // One nonblocking bus offer, never retry, and never await a slow peer
+        // in the batching loop. Receipt observation itself is bounded.
+        let mut publication = self.transport.publish(self.message(ctx, kind, data));
+        let ids: Vec<_> = publication.recipients().map(str::to_owned).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(permit) = observers.clone().try_acquire_owned() else {
+            self.app.event(
+                ctx,
+                kind,
+                "receipt observation full",
+                None,
+                Severity::Warning,
+            );
+            return;
+        };
+        let app = self.app.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
             for id in ids {
                 if publication.outcome(&id).await == Some(Outcome::Admitted) {
-                    self.app
-                        .event(&ctx, UPDATE, "hint admitted", Some(&id), Severity::Debug);
+                    app.event(&ctx, kind, "hint admitted", Some(&id), Severity::Debug);
                 } else {
-                    self.app.event(
+                    app.event(
                         &ctx,
-                        UPDATE,
-                        "update not admitted",
+                        kind,
+                        "hint not admitted",
                         Some(&id),
                         Severity::Warning,
                     );
                 }
             }
-        }
+        });
     }
 }
 

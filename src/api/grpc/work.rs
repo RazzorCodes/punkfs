@@ -28,7 +28,10 @@ enum Destination {
 type OpensByGuid = HashMap<String, HashMap<String, Destination>>;
 
 #[derive(Clone, Default)]
-pub(crate) struct Interests(Arc<Mutex<OpensByGuid>>);
+pub(crate) struct Interests(
+    Arc<Mutex<OpensByGuid>>,
+    Arc<OnceLock<crate::fleet::peer::Publisher>>,
+);
 
 pub(crate) struct Interest {
     interests: Interests,
@@ -60,7 +63,11 @@ impl Drop for Interest {
 
 impl Interests {
     pub fn active(&self) -> bool {
-        !self.0.lock().unwrap().is_empty()
+        self.1.get().is_some() || !self.0.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn set_publisher(&self, publisher: crate::fleet::peer::Publisher) {
+        let _ = self.1.set(publisher);
     }
 
     fn register(&self, guid: &str, handle: String, to: Destination) -> Interest {
@@ -106,6 +113,9 @@ impl Interests {
     }
 
     fn notify(&self, ctx: &OperationContext, guid: &str, data: bool, writer: Option<&str>) {
+        if let Some(publisher) = self.1.get() {
+            publisher.modified(ctx, guid);
+        }
         // Queue while holding the registry lock so a completed close removes
         // the open even if a separate operation still pins its descriptor.
         let files = self.0.lock().unwrap();

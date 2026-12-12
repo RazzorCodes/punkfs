@@ -521,6 +521,12 @@ impl Store {
         self.local
             .as_ref()
             .expect("local backing is configured")
+            .set_publisher(publisher.clone());
+        self.local
+            .as_ref()
+            .unwrap()
+            .backing
+            .interests
             .set_publisher(publisher);
     }
 
@@ -922,7 +928,6 @@ impl Store {
         }
 
         let mut outcomes: Vec<(String, ListingOutcome)> = Vec::new();
-        let mut any_answered = false;
         let observed_generations = self.peer_generation.lock().unwrap().clone();
 
         // Fetch in parallel under per-RPC deadlines. Preserve configuration
@@ -988,7 +993,6 @@ impl Store {
                         continue;
                     }
                     conn.touch();
-                    any_answered = true;
                     let children = resp
                         .into_inner()
                         .entries
@@ -1016,6 +1020,9 @@ impl Store {
             generations.get(node).copied().unwrap_or(0)
                 == observed_generations.get(node).copied().unwrap_or(0)
         });
+        let any_answered = outcomes
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, ListingOutcome::Answered(_)));
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
         for (node, outcome) in &outcomes {
@@ -1051,6 +1058,41 @@ impl Store {
         let generation = generations.entry(owner.to_string()).or_default();
         *generation = generation.wrapping_add(1);
         self.invalidate(&parent_of(path));
+    }
+
+    pub(crate) fn peer_modified(
+        &self,
+        ctx: &OperationContext,
+        owner: &str,
+        guid: &str,
+    ) -> Option<String> {
+        // Fence an older pull even if this GUID is not in our cache yet.
+        {
+            let mut generations = self.peer_generation.lock().unwrap();
+            let generation = generations.entry(owner.to_owned()).or_default();
+            *generation = generation.wrapping_add(1);
+        }
+        let path = self
+            .metadata_cache
+            .lock()
+            .unwrap()
+            .try_lookup_guid(Some(ctx), owner, guid)
+            .ok()
+            .flatten()
+            .map(|entry| entry.path);
+        let dir = path.map(|path| parent_of(&path));
+        if let Some(dir) = &dir {
+            self.invalidate(dir);
+        }
+        dir
+    }
+
+    pub(crate) fn refresh_peer_directory(
+        &self,
+        ctx: &OperationContext,
+        dir: &str,
+    ) -> Result<(), StoreError> {
+        self.fetch_listing(ctx, dir, true)
     }
 
     /// Forget a cached directory so the next access refetches it.

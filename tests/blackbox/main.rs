@@ -11,6 +11,7 @@
 //! end. No synthetic in-process mocks; the real binaries are the system
 //! under test.
 
+mod fanout;
 mod heartbeat;
 #[path = "jackrabbit.rs"]
 mod jackrabbit_wire;

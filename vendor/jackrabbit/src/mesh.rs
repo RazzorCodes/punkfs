@@ -253,6 +253,16 @@ impl Mesh {
             .all(|id| s.live.contains_key(id))
             .then(|| s.bus.publish(msg))
     }
+    /// Snapshot of currently enrolled peer IDs and their current endpoint URLs.
+    pub fn live_peers(&self) -> HashMap<String, String> {
+        self.state
+            .lock()
+            .unwrap()
+            .live
+            .iter()
+            .map(|(id, session)| (id.clone(), session.url.clone()))
+            .collect()
+    }
     pub fn known_peers(&self) -> HashSet<String> {
         let s = self.state.lock().unwrap();
         s.statics
@@ -303,6 +313,12 @@ impl Mesh {
         if let Some(worker) = self.discovery.lock().unwrap().as_ref() {
             worker.stop();
         }
+    }
+    /// Stop and join the discovery worker. This can block while an Avahi
+    /// request or browse finishes; call it outside an asynchronous worker.
+    pub fn join_discovery(&self) {
+        let worker = self.discovery.lock().unwrap().take();
+        drop(worker);
     }
     pub fn shutdown(&self) {
         self.quiesce();

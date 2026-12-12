@@ -70,26 +70,40 @@ pub(crate) fn scan_local_startup(
 }
 #[derive(Clone)]
 pub(crate) struct Publisher {
-    backing: Arc<Backing>,
-    tx: mpsc::Sender<(OperationContext, String)>,
+    node: String,
+    tx: mpsc::Sender<Notification>,
+}
+pub(crate) enum Notification {
+    Created(OperationContext, String),
+    Modified(OperationContext, String),
 }
 impl Publisher {
     pub(crate) fn created(&self, ctx: &OperationContext, path: &str) {
-        if self.tx.try_send((ctx.clone(), path.to_owned())).is_err() {
+        self.send(ctx, Notification::Created(ctx.clone(), path.to_owned()));
+    }
+    pub(crate) fn modified(&self, ctx: &OperationContext, guid: &str) {
+        self.send(ctx, Notification::Modified(ctx.clone(), guid.to_owned()));
+    }
+    fn send(&self, ctx: &OperationContext, message: Notification) {
+        if self.tx.try_send(message).is_err() {
             log(
                 ctx,
                 Severity::Warning,
                 "update",
-                "update queue unavailable",
-                self.backing.node_id(),
+                "hint queue unavailable",
+                &self.node,
                 None,
             );
         }
     }
 }
-pub(crate) fn notifications(
-    backing: Arc<Backing>,
-) -> (Publisher, mpsc::Receiver<(OperationContext, String)>) {
-    let (tx, rx) = mpsc::channel(64);
-    (Publisher { backing, tx }, rx)
+pub(crate) fn notifications(backing: Arc<Backing>) -> (Publisher, mpsc::Receiver<Notification>) {
+    let (tx, rx) = mpsc::channel(1024);
+    (
+        Publisher {
+            node: backing.node_id().to_owned(),
+            tx,
+        },
+        rx,
+    )
 }

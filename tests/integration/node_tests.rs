@@ -52,6 +52,56 @@ fn cached_open_truncates_the_moved_guid_not_the_replacement_name() {
     assert_eq!(fs::read(owner.raw("name")).unwrap(), b"replacement");
 }
 
+#[test]
+fn peer_creation_and_metadata_updates_are_persisted_without_reader_access() {
+    use std::os::unix::fs::PermissionsExt;
+    if !require_fuse() {
+        return;
+    }
+    let addr = addresses(2);
+    let owner = Node::start("owner", addr[0], &[("reader", addr[1])], "seed");
+    let mut reader = Node::start("reader", addr[1], &[("owner", addr[0])], "reader-seed");
+    let count = |node: &Node, operation: &str, message: &str| {
+        fs::read_to_string(node.logs.path().join("node.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| {
+                event["component"] == "peer.control"
+                    && event["operation"] == operation
+                    && event["message"] == message
+            })
+            .count()
+    };
+    let wait = |check: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !check() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| count(&owner, "enroll", "peer enrolled") > 0);
+    let before = count(&reader, "punkfs.update", "catalog hint reconciled");
+    fs::write(owner.path().join("new"), b"hello").unwrap();
+    wait(&|| count(&reader, "punkfs.update", "catalog hint reconciled") > before);
+    // After the receiver has catalogued the creation, a handle-less chmod
+    // must propagate even though nobody opened the file on the reader.
+    let before = count(&reader, "punkfs.modified", "modification hint received");
+    let refreshed = count(&reader, "punkfs.update", "catalog hint reconciled");
+    fs::set_permissions(owner.path().join("new"), fs::Permissions::from_mode(0o640)).unwrap();
+    wait(&|| count(&reader, "punkfs.modified", "modification hint received") > before);
+    wait(&|| count(&reader, "punkfs.update", "catalog hint reconciled") > refreshed);
+    reader.stop();
+    let db = punkfs::db::persistent::PersistentDb::open(&reader.logs.path().join("catalog.redb"))
+        .unwrap();
+    let entry = db
+        .get_by_path("/new")
+        .unwrap()
+        .expect("peer creation persisted");
+    assert_eq!(entry.node_id, "owner");
+    assert_eq!(entry.attr.access.mode & 0o777, 0o640);
+}
+
 struct Node {
     child: Child,
     root: tempfile::TempDir,
@@ -620,6 +670,8 @@ fn creation_is_published_with_the_fuse_correlation_id() {
     let accepted = wait_event(&b, "punkfs.update", "hint received");
     let correlation = accepted["correlation_id"].as_str().unwrap().to_string();
     wait_event(&a, "punkfs.update", "hint admitted");
+    let reconciled = wait_event(&b, "punkfs.update", "catalog hint reconciled");
+    assert_eq!(reconciled["correlation_id"], correlation);
     assert!(a.stop().success());
     let a_log = fs::read_to_string(a.logs.path().join("node.jsonl")).unwrap();
     let events: Vec<serde_json::Value> = a_log
@@ -637,15 +689,14 @@ fn creation_is_published_with_the_fuse_correlation_id() {
         && e["operation"] == "punkfs.update"
         && e["correlation_id"] == correlation));
     assert!(!a_log.contains("private payload"));
-    let names: Vec<_> = fs::read_dir(b.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert!(
-        !names.iter().any(|name| name == "published.txt"),
-        "a hint must not insert metadata without a listing"
-    );
     assert!(b.stop().success());
+    let db =
+        punkfs::db::persistent::PersistentDb::open(&b.logs.path().join("catalog.redb")).unwrap();
+    let entry = db
+        .get_by_path("/published.txt")
+        .unwrap()
+        .expect("creation hint reconciles into the database");
+    assert_eq!(entry.node_id, "a");
 }
 
 #[test]
