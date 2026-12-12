@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use fuser::RenameFlags;
+use prost::Message;
 use tokio::runtime::Runtime;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint};
@@ -970,6 +971,7 @@ impl Store {
             return Ok(None);
         }
 
+        let started = Instant::now();
         let mut outcomes: Vec<(String, ListingOutcome)> = Vec::new();
         let observed_generations = self.peer_generation.lock().unwrap().clone();
 
@@ -1004,7 +1006,7 @@ impl Store {
                             &peer,
                             event_path.as_deref(),
                         ),
-                        |_| None,
+                        |response| Some(response.encoded_len() as u64),
                     )
                     .await;
                     (index, answer)
@@ -1021,6 +1023,8 @@ impl Store {
             tasks.abort_all();
             answers
         });
+        let network_duration = started.elapsed();
+        let reconciliation_started = Instant::now();
 
         for (conn, answer) in nodes.iter().zip(answers) {
             match answer {
@@ -1079,6 +1083,25 @@ impl Store {
             && outcomes
                 .iter()
                 .all(|(_, outcome)| !matches!(outcome, ListingOutcome::Unreachable));
+        let answered = outcomes
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, ListingOutcome::Answered(_)))
+            .count();
+        let missing = outcomes
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, ListingOutcome::Missing))
+            .count();
+        let unreachable = outcomes
+            .iter()
+            .filter(|(_, outcome)| matches!(outcome, ListingOutcome::Unreachable))
+            .count();
+        let entries = outcomes
+            .iter()
+            .map(|(_, outcome)| match outcome {
+                ListingOutcome::Answered(children) => children.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
         for (node, outcome) in &outcomes {
@@ -1111,6 +1134,60 @@ impl Store {
         }
         drop(generations);
 
+        if let Some(logger) = crate::telemetry::global()
+            .filter(|logger| logger.enabled(crate::telemetry::Severity::Info))
+        {
+            let mut event = crate::telemetry::Event::new(
+                crate::telemetry::Severity::Info,
+                "store.listing",
+                "peer directory refresh completed",
+            );
+            event.operation = Some("refresh".into());
+            event.fields.insert("path".into(), serde_json::json!(dir));
+            event
+                .fields
+                .insert("node".into(), serde_json::json!(self.node_id()));
+            event
+                .fields
+                .insert("peer_count".into(), serde_json::json!(nodes.len()));
+            event
+                .fields
+                .insert("answered".into(), serde_json::json!(answered));
+            event
+                .fields
+                .insert("missing".into(), serde_json::json!(missing));
+            event
+                .fields
+                .insert("unreachable".into(), serde_json::json!(unreachable));
+            event.fields.insert(
+                "superseded".into(),
+                serde_json::json!(nodes.len() - answered - missing - unreachable),
+            );
+            event
+                .fields
+                .insert("entries".into(), serde_json::json!(entries));
+            event
+                .fields
+                .insert("complete".into(), serde_json::json!(complete));
+            event.fields.insert(
+                "duration_us".into(),
+                serde_json::json!(started.elapsed().as_micros().min(u64::MAX as u128) as u64),
+            );
+            event.fields.insert(
+                "peer_wait_us".into(),
+                serde_json::json!(network_duration.as_micros().min(u64::MAX as u128) as u64),
+            );
+            event.fields.insert(
+                "reconciliation_us".into(),
+                serde_json::json!(
+                    reconciliation_started
+                        .elapsed()
+                        .as_micros()
+                        .min(u64::MAX as u128) as u64
+                ),
+            );
+            logger.emit_in(ctx, event);
+        }
         if any_answered {
             self.listed.lock().unwrap().insert(dir.to_owned());
             Ok(validated)
@@ -1576,16 +1653,51 @@ impl StoreApi for Store {
                 return Ok(entries.into_iter().map(store_child).collect());
             }
         }
-        let _ = self.ensure_listed_in(ctx, path);
+        let refresh = self.ensure_listed_in(ctx, path);
+        if let Err(error) = &refresh {
+            if let Some(logger) = crate::telemetry::global()
+                .filter(|logger| logger.enabled(crate::telemetry::Severity::Warning))
+            {
+                let mut event = crate::telemetry::Event::new(
+                    crate::telemetry::Severity::Warning,
+                    "store.listing",
+                    "directory refresh failed; using cached catalog",
+                );
+                event.operation = Some("fallback".into());
+                event.fields.insert("path".into(), serde_json::json!(path));
+                event
+                    .fields
+                    .insert("error".into(), serde_json::json!(format!("{error:?}")));
+                logger.emit_in(ctx, event);
+            }
+        }
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
         if let Some(entries) = cache.fresh_children(ctx, path) {
             return Ok(entries.into_iter().map(store_child).collect());
         }
-        cache
+        let entries = cache
             .try_lookup_children(Some(ctx), path)
-            .map(|entries| entries.into_iter().map(store_child).collect())
-            .map_err(StoreError::Io)
+            .map_err(StoreError::Io)?;
+        if let Some(logger) = crate::telemetry::global()
+            .filter(|logger| logger.enabled(crate::telemetry::Severity::Debug))
+        {
+            let mut event = crate::telemetry::Event::new(
+                crate::telemetry::Severity::Debug,
+                "store.listing",
+                "directory served from catalog without fresh snapshot",
+            );
+            event.operation = Some("fallback".into());
+            event.fields.insert("path".into(), serde_json::json!(path));
+            event
+                .fields
+                .insert("refresh_failed".into(), serde_json::json!(refresh.is_err()));
+            event
+                .fields
+                .insert("entries".into(), serde_json::json!(entries.len()));
+            logger.emit_in(ctx, event);
+        }
+        Ok(entries.into_iter().map(store_child).collect())
     }
 
     fn ensure_listed_in(&self, ctx: &OperationContext, dir: &str) -> Result<(), StoreError> {
@@ -1962,7 +2074,7 @@ impl StoreApi for Store {
             client.list_xattr(ctx.request(request)),
             Completion::start(),
             RpcEvent::new(ctx, "list_xattr", self.node_id(), &node, Some(path)),
-            |_| None,
+            |response| Some(response.value.len() as u64),
         ))?;
         self.conn_for(&node)?.touch();
         Ok(response.into_inner().value)

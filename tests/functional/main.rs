@@ -19,6 +19,7 @@ mod correlation;
 mod descriptors;
 mod freshness_races;
 mod jackrabbit_peer;
+mod listing_telemetry;
 mod merge;
 mod metadata_cache;
 mod multinode;

@@ -8,6 +8,8 @@ pub(crate) struct CompletionFields {
     pub guid: Option<String>,
     pub peer_node: Option<String>,
     pub bytes: Option<u64>,
+    pub entry_count: Option<u64>,
+    pub xattr_count: Option<u64>,
     pub errno: Option<i32>,
     pub grpc_code: Option<tonic::Code>,
 }
@@ -74,6 +76,12 @@ impl Completed {
         }
         if let Some(x) = self.fields.bytes {
             f.insert("bytes".into(), x.into());
+        }
+        if let Some(x) = self.fields.entry_count {
+            f.insert("entry_count".into(), x.into());
+        }
+        if let Some(x) = self.fields.xattr_count {
+            f.insert("xattr_count".into(), x.into());
         }
         if let Some(x) = self.fields.errno {
             f.insert("errno".into(), x.into());

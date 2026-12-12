@@ -105,7 +105,7 @@ macro_rules! methods {
     };
 }
 methods! {
-    list_directory serve_list_directory(ListDirectoryRequest => ListDirectoryResponse) |c,r| path(c,&r.path), |_e,_v| ();
+    list_directory serve_list_directory(ListDirectoryRequest => ListDirectoryResponse) |c,r| path(c,&r.path), |e,v| { e.entry_count = Some(v.entries.len() as u64); };
     get_attr serve_get_attr(GetAttrRequest => GetAttrResponse) |c,r| if r.handle.is_empty(){path(c,&r.path)}, |e,v| attr(e,v.attr.as_ref());
     read_link serve_read_link(ReadLinkRequest => ReadLinkResponse) |c,r| path(c,&r.path), |_e,_v| ();
     open_file serve_open_file(OpenFileRequest => OpenFileResponse) |c,r| path(c,&r.path), |_e,_v| ();
@@ -115,7 +115,7 @@ methods! {
     fsync_file serve_fsync_file(FsyncFileRequest => FsyncFileResponse) |c,r| if r.handle.is_empty(){path(c,&r.path)}, |_e,_v| ();
     set_attr serve_set_attr(SetAttrRequest => SetAttrResponse) |c,r| if r.handle.is_empty(){path(c,&r.path)}, |e,v| attr(e,v.attr.as_ref());
     get_xattr serve_get_xattr(XattrRequest => XattrResponse) |c,r| path(c,&r.path), |_e,_v| ();
-    list_xattr serve_list_xattr(XattrRequest => XattrResponse) |c,r| path(c,&r.path), |_e,_v| ();
+    list_xattr serve_list_xattr(XattrRequest => XattrResponse) |c,r| path(c,&r.path), |e,v| { e.bytes = Some(v.value.len() as u64); e.xattr_count = Some(v.value.iter().filter(|byte| **byte == 0).count() as u64); };
     set_xattr serve_set_xattr(XattrRequest => XattrResponse) |c,r| path(c,&r.path), |_e,_v| ();
     remove_xattr serve_remove_xattr(XattrRequest => XattrResponse) |c,r| path(c,&r.path), |_e,_v| ();
     stat_fs serve_stat_fs(StatFsRequest => StatFsResponse) |_c,_r| (), |_e,_v| ();

@@ -888,7 +888,7 @@ fn reply_xattr(
 ) {
     match result {
         Ok(data) if size == 0 => {
-            fs.complete(op, None, None);
+            fs.complete(op, None, Some(data.len()));
             reply.size(data.len() as u32)
         }
         Ok(data) if data.len() <= size as usize => {

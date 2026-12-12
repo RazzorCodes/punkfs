@@ -54,4 +54,29 @@ fn missing_peer_directory_removes_its_children_but_not_other_owners() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let events = super::listing_telemetry::events(&reader);
+        if let Some(summary) = events.iter().find(|event| {
+            event["component"] == "store.listing"
+                && event["operation"] == "refresh"
+                && event["fields"]["path"] == "/shared"
+                && event["fields"]["missing"] == 1
+                && event["fields"]["answered"] == 1
+        }) {
+            assert_eq!(summary["fields"]["complete"], true);
+            assert!(events.iter().any(|event| {
+                event["component"] == "operation.completed"
+                    && event["operation"] == "list_directory"
+                    && event["fields"]["grpc_code"] == "notfound"
+                    && event["correlation_id"] == summary["correlation_id"]
+            }));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing owner outcome not logged"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

@@ -15,8 +15,10 @@ mod fanout;
 mod heartbeat;
 #[path = "jackrabbit.rs"]
 mod jackrabbit_wire;
+mod listing_telemetry;
 mod metadata_cache;
 mod missing_directory;
+mod mixed_version;
 mod operation_events;
 mod shared_mount;
 mod work_connector;

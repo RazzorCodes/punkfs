@@ -153,6 +153,30 @@ fn metadata_cache_correlation_child() {
             "cache event must share the outbound RPC ID"
         );
     }
+    let summary = events
+        .iter()
+        .find(|event| {
+            event["component"] == "store.listing"
+                && event["operation"] == "refresh"
+                && event["correlation_id"] == listing.id().to_string()
+        })
+        .expect("peer listing summary must retain the request correlation ID");
+    assert_eq!(summary["fields"]["path"], "/");
+    assert_eq!(summary["fields"]["peer_count"], 1);
+    assert_eq!(summary["fields"]["answered"], 1);
+    assert_eq!(summary["fields"]["complete"], true);
+    assert!(summary["fields"]["peer_wait_us"].is_number());
+    assert!(summary["fields"]["reconciliation_us"].is_number());
+    assert!(summary["fields"]["entries"].as_u64().unwrap() >= 1);
+    assert!(events.iter().any(|event| {
+        event["component"] == "operation.completed"
+            && event["operation"] == "list_directory"
+            && event["fields"]["stage"] == "rpc_server"
+            && event["correlation_id"] == listing.id().to_string()
+            && event["fields"]["entry_count"]
+                .as_u64()
+                .is_some_and(|n| n >= 1)
+    }));
     // Cache diagnostics remain path-free. Dedicated audit completions carry paths.
     assert!(
         events

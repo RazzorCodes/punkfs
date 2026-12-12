@@ -25,6 +25,35 @@ use crate::TIMEOUT;
 use crate::filesystem::filesystem::Fs;
 use crate::store::StoreApi;
 
+/// A failed refresh can still serve last-known metadata, but that fallback
+/// must remain distinguishable from a successful owner response in telemetry.
+fn refresh_or_cached(
+    store: &dyn StoreApi,
+    ctx: &crate::telemetry::OperationContext,
+    entry: &crate::core::types::FsEntry,
+) -> crate::core::types::FileAttrData {
+    match store.refresh_in(ctx, &entry.path) {
+        Ok(attr) => attr,
+        Err(error) => {
+            if let Some(logger) = crate::telemetry::global()
+                .filter(|logger| logger.enabled(crate::telemetry::Severity::Warning))
+            {
+                let mut event = crate::telemetry::Event::new(
+                    crate::telemetry::Severity::Warning,
+                    "filesystem.metadata",
+                    "attribute refresh failed; using cached metadata",
+                );
+                event.operation = Some("fallback".into());
+                event
+                    .fields
+                    .insert("error".into(), serde_json::json!(format!("{error:?}")));
+                logger.emit_in(ctx, event);
+            }
+            entry.attr.clone()
+        }
+    }
+}
+
 /// Resolve `parent`/`name` to an inode and its attributes.
 ///
 /// Params:
@@ -75,7 +104,7 @@ pub(crate) fn lookup_decision(
     {
         match store.fresh_attr_in(ctx, &entry.path)? {
             Some(attr) => attr,
-            None => store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr),
+            None => refresh_or_cached(store, ctx, &entry),
         }
     } else {
         entry.attr
@@ -104,7 +133,7 @@ pub(crate) fn getattr_decision(
     }
     let attr = match store.fresh_attr_in(ctx, &entry.path)? {
         Some(attr) => attr,
-        None => store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr),
+        None => refresh_or_cached(store, ctx, &entry),
     };
     Ok(helpers::attr_from(ino, &attr, uid, gid))
 }

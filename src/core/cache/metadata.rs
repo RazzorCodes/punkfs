@@ -343,17 +343,40 @@ impl MetadataCache {
 
     pub(crate) fn directory_is_fresh(&mut self, ctx: &OperationContext, dir: &str) -> bool {
         self.prune_expired();
-        let fresh = self
-            .ttl
-            .zip(self.fresh_directories.get(dir))
-            .is_some_and(|(ttl, snapshot)| snapshot.validated_at.elapsed() < ttl);
-        if fresh {
+        let snapshot = self.fresh_directories.get(dir);
+        let age = snapshot.map(|snapshot| snapshot.validated_at.elapsed());
+        let fresh = self.ttl.zip(age).is_some_and(|(ttl, age)| age < ttl);
+        if self.debug_enabled() {
+            let reason = match (self.ttl, age, fresh) {
+                (None, _, _) => "disabled",
+                (_, None, _) => "not_resident_or_expired",
+                (_, Some(_), false) => "expired",
+                (_, Some(_), true) => "valid",
+            };
             self.emit(
                 Some(ctx),
                 Severity::Debug,
                 "listing_cache",
-                "fresh directory cache hit",
-                &[],
+                "directory cache checked",
+                &[
+                    (
+                        "decision",
+                        serde_json::json!(if fresh { "hit" } else { "miss" }),
+                    ),
+                    ("reason", serde_json::json!(reason)),
+                    (
+                        "age_ms",
+                        serde_json::json!(age.map(|v| v.as_millis() as u64)),
+                    ),
+                    (
+                        "ttl_ms",
+                        serde_json::json!(self.ttl.map(|v| v.as_millis() as u64)),
+                    ),
+                    (
+                        "entries",
+                        serde_json::json!(snapshot.map(|v| v.children.len())),
+                    ),
+                ],
             );
         }
         fresh
@@ -389,6 +412,13 @@ impl MetadataCache {
         now: Instant,
     ) -> Result<(), String> {
         if self.ttl.is_none_or(|ttl| now.elapsed() >= ttl) {
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "listing_cache",
+                "directory cache admission skipped",
+                &[("reason", serde_json::json!("disabled_or_expired"))],
+            );
             return Ok(());
         }
         let rows = self.rows_under(Some(ctx), dir, true)?;
@@ -396,6 +426,17 @@ impl MetadataCache {
         // A partial directory is not a valid listing. Do not overfill the
         // bounded cache just to discover that it cannot hold this snapshot.
         if self.max_entries.is_some_and(|max| children.len() + 1 > max) {
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "listing_cache",
+                "directory cache admission skipped",
+                &[
+                    ("reason", serde_json::json!("capacity")),
+                    ("entries", serde_json::json!(children.len())),
+                    ("max_entries", serde_json::json!(self.max_entries)),
+                ],
+            );
             return Ok(());
         }
         for row in rows.into_values() {
@@ -428,12 +469,27 @@ impl MetadataCache {
             .iter()
             .all(|path| self.get_entry_by_path(path).is_some())
         {
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "listing_cache",
+                "directory cache admitted",
+                &[("entries", serde_json::json!(children.len()))],
+            );
             self.fresh_directories.insert(
                 dir.to_owned(),
                 FreshDirectory {
                     validated_at: now,
                     children,
                 },
+            );
+        } else {
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "listing_cache",
+                "directory cache admission skipped",
+                &[("reason", serde_json::json!("evicted"))],
             );
         }
         Ok(())
@@ -445,19 +501,46 @@ impl MetadataCache {
         path: &str,
     ) -> Option<FileAttrData> {
         self.prune_expired();
-        let ttl = self.ttl?;
-        if self.fresh_attributes.get(path)?.elapsed() >= ttl {
-            return None;
+        let age = self.fresh_attributes.get(path).map(|at| at.elapsed());
+        let valid = self.ttl.zip(age).is_some_and(|(ttl, age)| age < ttl);
+        let attr = valid
+            .then(|| self.get_entry_by_path(path).map(|entry| entry.attr.clone()))
+            .flatten();
+        if self.debug_enabled() {
+            let reason = if self.ttl.is_none() {
+                "disabled"
+            } else if age.is_none() {
+                "not_resident_or_expired"
+            } else if !valid {
+                "expired"
+            } else if attr.is_none() {
+                "not_resident"
+            } else {
+                "valid"
+            };
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "attribute_cache",
+                "attribute cache checked",
+                &[
+                    (
+                        "decision",
+                        serde_json::json!(if attr.is_some() { "hit" } else { "miss" }),
+                    ),
+                    ("reason", serde_json::json!(reason)),
+                    (
+                        "age_ms",
+                        serde_json::json!(age.map(|v| v.as_millis() as u64)),
+                    ),
+                    (
+                        "ttl_ms",
+                        serde_json::json!(self.ttl.map(|v| v.as_millis() as u64)),
+                    ),
+                ],
+            );
         }
-        let attr = self.get_entry_by_path(path)?.attr.clone();
-        self.emit(
-            Some(ctx),
-            Severity::Debug,
-            "attribute_cache",
-            "fresh attribute cache hit",
-            &[],
-        );
-        Some(attr)
+        attr
     }
 
     pub(crate) fn mark_attribute_fresh(&mut self, path: &str, attr: &FileAttrData, now: Instant) {
@@ -836,6 +919,13 @@ impl MetadataCache {
     /// Mark a node as locally accessible even during remote-only reconciliation.
     pub(crate) fn set_local_node(&mut self, node: String) {
         self.local_node = Some(node);
+    }
+
+    fn debug_enabled(&self) -> bool {
+        self.logger
+            .as_ref()
+            .or_else(|| telemetry::global())
+            .is_some_and(|logger| logger.enabled(Severity::Debug))
     }
 
     fn emit(
