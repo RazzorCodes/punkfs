@@ -239,6 +239,7 @@ fn smoke_cli_parser_initializes_defaults() {
     assert_eq!(cfg.node_id, "node");
     assert!(cfg.listen.is_none());
     assert!(cfg.peers.is_empty());
+    assert_eq!(cfg.cache_ttl, Duration::from_secs(5));
 }
 
 #[test]

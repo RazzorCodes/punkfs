@@ -824,3 +824,59 @@ fn bind_failure_does_not_cover_the_backing_directory() {
             .success()
     );
 }
+
+#[test]
+fn fresh_remote_listing_supplies_attributes_without_per_child_rpcs() {
+    if !require_fuse() {
+        return;
+    }
+    let addr = addresses(2);
+    let owner = Node::start("owner", addr[0], &[], "seed");
+    fs::create_dir(owner.raw("many")).unwrap();
+    for n in 0..30 {
+        fs::write(owner.raw(&format!("many/{n:03}")), b"payload").unwrap();
+    }
+    let reader = Node::start("reader", addr[1], &[("owner", addr[0])], "reader-seed");
+    let dir = reader.path().join("many");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !dir.is_dir() {
+        assert!(Instant::now() < deadline, "directory was not discovered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 30);
+    for n in 0..30 {
+        assert_eq!(fs::metadata(dir.join(format!("{n:03}"))).unwrap().len(), 7);
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let events = fs::read_to_string(reader.logs.path().join("node.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = events
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let list = records
+        .iter()
+        .filter(|event| {
+            event["operation"] == "list_directory"
+                && event["fields"]["stage"] == "rpc_client"
+                && event["fields"]["path"] == "/many"
+        })
+        .count();
+    let attrs = records
+        .iter()
+        .filter(|event| {
+            event["operation"] == "get_attr"
+                && event["fields"]["stage"] == "rpc_client"
+                && event["fields"]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/many/"))
+        })
+        .count();
+    assert!(
+        (1..=2).contains(&list),
+        "expected one directory fetch, got {list}"
+    );
+    assert_eq!(
+        attrs, 0,
+        "listing attributes should avoid child attribute RPCs"
+    );
+}

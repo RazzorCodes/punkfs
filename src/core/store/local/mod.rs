@@ -97,12 +97,14 @@ impl Local {
         dir: &str,
     ) -> Result<(), StoreError> {
         let generation = store.local_generation();
-        let entries = match dir::list(self, ctx, dir) {
-            Ok(entries) => entries,
-            Err(StoreError::Local(libc::ENOENT)) => Vec::new(),
+        let outcome = match dir::list(self, ctx, dir) {
+            Ok(entries) => crate::core::cache::metadata::ListingOutcome::Answered(entries),
+            Err(StoreError::Local(libc::ENOENT)) => {
+                crate::core::cache::metadata::ListingOutcome::Missing
+            }
             Err(e) => return Err(e),
         };
-        store.reconcile_local_listing(ctx, dir, entries, generation)
+        store.reconcile_local_listing(ctx, dir, outcome, generation)
     }
 
     fn ensure_parents(&self, path: &str) -> Result<(), StoreError> {
@@ -455,14 +457,20 @@ impl Local {
         path: &str,
     ) -> Result<FileAttrData, StoreError> {
         let expected = store.catalog_path_in(ctx, path)?;
+        let generation = store.owner_generation(self.backing.node_id());
+        let started = std::time::Instant::now();
         let attr = self.entry(path)?.attr;
-        store.store_attr(
+        if !store.store_attr_checked(
             ctx,
             path,
             expected.as_ref(),
             self.backing.node_id(),
-            attr.clone(),
-        )?;
+            generation,
+            &attr,
+            started,
+        )? {
+            return Err(StoreError::Io("attribute refresh superseded".into()));
+        }
         Ok(attr)
     }
 
@@ -476,6 +484,7 @@ impl Local {
         let _guard = self.mutation.lock().unwrap();
         let result = (|| {
             meta::setattr(&self.backing.existing(path).map_err(error)?, changes)?;
+            store.fence_owner_change(path, self.backing.node_id());
             let attr = self.refresh_entry(store, ctx, path)?;
             self.backing
                 .interests

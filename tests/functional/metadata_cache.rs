@@ -2,8 +2,8 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use punkfs::core::cache::metadata::{ListingOutcome, MetadataCache};
-use punkfs::core::types::{Availability, FsEntry};
 use punkfs::core::types::misc::{Access, FileAttrData, FileTimes, FsEntryKind, Stat};
+use punkfs::core::types::{Availability, FsEntry};
 use punkfs::telemetry::{self, Config, Destination, OperationContext, Severity};
 
 #[test]
@@ -337,6 +337,28 @@ fn cache_ttl_and_max_size_evict_memory_but_keep_redb_inodes() {
 }
 
 #[test]
+fn pruning_tracks_staggered_expirations_including_entries_before_attach() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(
+        punkfs::db::persistent::PersistentDb::open(&dir.path().join("cache.redb")).unwrap(),
+    );
+    let mut cache = MetadataCache::new();
+    cache.upsert_entry(event_test_entry("/older", "g1", "node-a"));
+    std::thread::sleep(Duration::from_millis(200));
+    cache
+        .attach_db(db, Some(Duration::from_millis(500)), None)
+        .unwrap();
+    cache.upsert_entry(event_test_entry("/newer", "g2", "node-a"));
+    std::thread::sleep(Duration::from_millis(350));
+    cache.prune_expired();
+    assert!(!cache.entries.iter().any(|entry| entry.path == "/older"));
+    assert!(cache.entries.iter().any(|entry| entry.path == "/newer"));
+    std::thread::sleep(Duration::from_millis(200));
+    cache.prune_expired();
+    assert!(!cache.entries.iter().any(|entry| entry.path == "/newer"));
+}
+
+#[test]
 fn persisted_listing_reconciles_after_eviction_without_deleting_other_owner() {
     let dir = tempfile::tempdir().unwrap();
     let db = std::sync::Arc::new(
@@ -471,4 +493,308 @@ fn cache_events_obey_info_threshold() {
             .iter()
             .all(|e| e["severity"] != "debug" && e["severity"] != "trace")
     );
+}
+
+#[test]
+fn persisted_conflicting_peer_survives_other_owner_missing_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(
+        punkfs::db::persistent::PersistentDb::open(&dir.path().join("catalog.redb")).unwrap(),
+    );
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db.clone(), Some(Duration::from_secs(5)), Some(64))
+        .unwrap();
+    let first = event_test_entry("/shared/conflict", "first-guid", "first");
+    let second = event_test_entry("/shared/conflict", "second-guid", "second");
+    let conflict = cache.reconcile_from(
+        "/shared",
+        vec![
+            ("first".into(), ListingOutcome::Answered(vec![first])),
+            ("second".into(), ListingOutcome::Answered(vec![second])),
+        ],
+    );
+    assert_eq!(conflict, vec!["/shared/conflict"]);
+    let inode = cache.lookup_inode("/shared/conflict").unwrap();
+    cache.reconcile_from(
+        "/shared/nested",
+        vec![
+            (
+                "first".into(),
+                ListingOutcome::Answered(vec![event_test_entry(
+                    "/shared/nested/first",
+                    "nested-a",
+                    "first",
+                )]),
+            ),
+            (
+                "second".into(),
+                ListingOutcome::Answered(vec![event_test_entry(
+                    "/shared/nested/second",
+                    "nested-b",
+                    "second",
+                )]),
+            ),
+        ],
+    );
+    cache.flush().unwrap();
+    drop(cache);
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db, Some(Duration::from_secs(5)), Some(2))
+        .unwrap();
+    cache.reconcile_from(
+        "/shared",
+        vec![
+            ("first".into(), ListingOutcome::Missing),
+            ("second".into(), ListingOutcome::Unreachable),
+        ],
+    );
+    let survivor = cache
+        .lookup_entry_by_path("/shared/conflict")
+        .expect("other owner's conflict survives");
+    assert_eq!(survivor.node_id, "second");
+    assert_eq!(survivor.guid, "second-guid");
+    assert_ne!(
+        survivor.inode, inode,
+        "different owners' files must not alias a FUSE inode"
+    );
+    let second_inode = survivor.inode;
+    cache.reconcile_from(
+        "/shared",
+        vec![(
+            "second".into(),
+            ListingOutcome::Answered(vec![event_test_entry(
+                "/shared/conflict",
+                "second-guid",
+                "second",
+            )]),
+        )],
+    );
+    assert_eq!(cache.lookup_inode("/shared/conflict"), Some(second_inode));
+    assert!(cache.lookup_entry_by_path("/shared/nested/first").is_none());
+    assert!(
+        cache
+            .lookup_entry_by_path("/shared/nested/second")
+            .is_some()
+    );
+    cache.flush().unwrap();
+}
+
+#[test]
+fn removed_directory_prunes_only_that_owners_cached_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(
+        punkfs::db::persistent::PersistentDb::open(&dir.path().join("catalog.redb")).unwrap(),
+    );
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db, Some(Duration::from_secs(5)), Some(64))
+        .unwrap();
+    let mut first = event_test_entry("/shared", "dir-first", "first");
+    first.kind = FsEntryKind::Directory;
+    first.attr.kind = FsEntryKind::Directory;
+    let mut second = event_test_entry("/shared", "dir-second", "second");
+    second.kind = FsEntryKind::Directory;
+    second.attr.kind = FsEntryKind::Directory;
+    cache.reconcile_from(
+        "/",
+        vec![
+            ("first".into(), ListingOutcome::Answered(vec![first])),
+            ("second".into(), ListingOutcome::Answered(vec![second])),
+        ],
+    );
+    cache.reconcile_from(
+        "/shared",
+        vec![
+            (
+                "first".into(),
+                ListingOutcome::Answered(vec![event_test_entry("/shared/first", "first", "first")]),
+            ),
+            (
+                "second".into(),
+                ListingOutcome::Answered(vec![event_test_entry(
+                    "/shared/second",
+                    "second",
+                    "second",
+                )]),
+            ),
+        ],
+    );
+    cache.reconcile_from(
+        "/",
+        vec![
+            ("first".into(), ListingOutcome::Answered(vec![])),
+            ("second".into(), ListingOutcome::Unreachable),
+        ],
+    );
+    assert!(cache.lookup_entry_by_path("/shared/first").is_none());
+    assert!(cache.lookup_entry_by_path("/shared/second").is_some());
+    assert_eq!(
+        cache.lookup_entry_by_path("/shared").unwrap().node_id,
+        "second"
+    );
+    cache.flush().unwrap();
+}
+
+#[test]
+fn owner_startup_snapshot_keeps_conflicting_peer_contribution() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = punkfs::db::persistent::PersistentDb::open(&dir.path().join("catalog.redb")).unwrap();
+    let first = event_test_entry("/conflict", "first-guid", "first");
+    let second = event_test_entry("/conflict", "second-guid", "second");
+    db.reconcile_owner_snapshot("first", &[first]).unwrap();
+    let (second_rows, conflicts) = db.reconcile_owner_snapshot("second", &[second]).unwrap();
+    assert_eq!(conflicts, vec!["/conflict"]);
+    let second_inode = second_rows[0].inode;
+    assert_ne!(
+        second_inode,
+        db.get_by_path("/conflict").unwrap().unwrap().inode
+    );
+    db.reconcile_owner_snapshot("first", &[]).unwrap();
+    let remaining = db.get_by_path("/conflict").unwrap().unwrap();
+    assert_eq!(remaining.node_id, "second");
+    assert_eq!(remaining.guid, "second-guid");
+    assert_eq!(remaining.inode, second_inode);
+}
+
+#[test]
+fn empty_peer_directories_are_persisted_and_missing_owner_markers_are_deleted() {
+    use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.redb");
+    let db = std::sync::Arc::new(punkfs::db::persistent::PersistentDb::open(&path).unwrap());
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db.clone(), Some(Duration::from_secs(5)), Some(16))
+        .unwrap();
+    cache.reconcile_from(
+        "/empty",
+        vec![
+            ("first".into(), ListingOutcome::Answered(vec![])),
+            ("second".into(), ListingOutcome::Answered(vec![])),
+        ],
+    );
+    cache.flush().unwrap();
+    drop(cache);
+    drop(db);
+    let key_a = serde_json::to_string(&("first", "/empty")).unwrap();
+    let key_b = serde_json::to_string(&("second", "/empty")).unwrap();
+    {
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let table = txn
+            .open_table(TableDefinition::<&str, u8>::new("owner_directories"))
+            .unwrap();
+        assert!(table.get(key_a.as_str()).unwrap().is_some());
+        assert!(table.get(key_b.as_str()).unwrap().is_some());
+    }
+    let db = std::sync::Arc::new(punkfs::db::persistent::PersistentDb::open(&path).unwrap());
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db.clone(), Some(Duration::from_secs(5)), Some(16))
+        .unwrap();
+    cache.reconcile_from(
+        "/empty",
+        vec![
+            ("first".into(), ListingOutcome::Missing),
+            ("second".into(), ListingOutcome::Unreachable),
+        ],
+    );
+    cache.flush().unwrap();
+    drop(cache);
+    drop(db);
+    let db = Database::create(&path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let table = txn
+        .open_table(TableDefinition::<&str, u8>::new("owner_directories"))
+        .unwrap();
+    assert!(table.get(key_a.as_str()).unwrap().is_none());
+    assert!(table.get(key_b.as_str()).unwrap().is_some());
+}
+
+#[test]
+fn renamed_peer_entry_keeps_inode_when_destination_was_already_claimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = std::sync::Arc::new(
+        punkfs::db::persistent::PersistentDb::open(&dir.path().join("catalog.redb")).unwrap(),
+    );
+    let mut cache = MetadataCache::new();
+    cache
+        .attach_db(db, Some(Duration::from_secs(5)), Some(64))
+        .unwrap();
+    cache.reconcile_from(
+        "/",
+        vec![
+            (
+                "first".into(),
+                ListingOutcome::Answered(vec![event_test_entry(
+                    "/destination",
+                    "first-guid",
+                    "first",
+                )]),
+            ),
+            (
+                "second".into(),
+                ListingOutcome::Answered(vec![event_test_entry(
+                    "/source",
+                    "second-guid",
+                    "second",
+                )]),
+            ),
+        ],
+    );
+    let inode = cache.lookup_inode("/source").unwrap();
+    assert_eq!(
+        cache.reconcile_from(
+            "/",
+            vec![
+                ("first".into(), ListingOutcome::Unreachable),
+                (
+                    "second".into(),
+                    ListingOutcome::Answered(vec![event_test_entry(
+                        "/destination",
+                        "second-guid",
+                        "second"
+                    )])
+                ),
+            ]
+        ),
+        vec!["/destination"]
+    );
+    cache.reconcile_from(
+        "/",
+        vec![
+            ("first".into(), ListingOutcome::Missing),
+            ("second".into(), ListingOutcome::Unreachable),
+        ],
+    );
+    assert_eq!(cache.lookup_inode("/destination"), Some(inode));
+    assert!(cache.lookup_inode("/source").is_none());
+    cache.flush().unwrap();
+}
+
+#[test]
+fn startup_snapshot_preserves_moved_inode_through_a_destination_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = punkfs::db::persistent::PersistentDb::open(&dir.path().join("catalog.redb")).unwrap();
+    let first = event_test_entry("/destination", "first-guid", "first");
+    let second = event_test_entry("/source", "second-guid", "second");
+    db.reconcile_owner_snapshot("first", &[first]).unwrap();
+    let (rows, _) = db.reconcile_owner_snapshot("second", &[second]).unwrap();
+    let inode = rows[0].inode;
+    let (moved, conflicts) = db
+        .reconcile_owner_snapshot(
+            "second",
+            &[event_test_entry("/destination", "second-guid", "second")],
+        )
+        .unwrap();
+    assert_eq!(conflicts, vec!["/destination"]);
+    assert_eq!(moved[0].inode, inode);
+    db.reconcile_owner_snapshot("first", &[]).unwrap();
+    assert_eq!(
+        db.get_by_path("/destination").unwrap().unwrap().inode,
+        inode
+    );
+    assert!(db.get_by_path("/source").unwrap().is_none());
 }

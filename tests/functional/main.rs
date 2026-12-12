@@ -17,6 +17,7 @@ mod shared_posix_contract;
 mod config;
 mod correlation;
 mod descriptors;
+mod freshness_races;
 mod jackrabbit_peer;
 mod merge;
 mod metadata_cache;

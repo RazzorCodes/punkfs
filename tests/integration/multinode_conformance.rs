@@ -65,6 +65,26 @@ fn a_directory_present_on_both_nodes_is_merged() {
     assert_eq!(names, vec!["only-a.txt", "only-b.txt"]);
 }
 
+#[test]
+fn missing_backing_directory_removes_only_that_nodes_children() {
+    if !common::require_fuse() {
+        return;
+    }
+    let cluster = common::TestCluster::empty(2);
+    cluster.node(0).seed("shared/from-a", b"a");
+    cluster.node(1).seed("shared/from-b", b"b");
+    let mount = common::MultiMount::new(&cluster);
+    let names = || {
+        std::fs::read_dir(mount.at("shared"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(), ["from-a".into(), "from-b".into()].into());
+    std::fs::remove_dir_all(cluster.node(0).root().join("shared")).unwrap();
+    assert_eq!(names(), ["from-b".into()].into());
+}
+
 /// With one node gone, its files stay listed but reads report a specific
 /// "the node is unreachable" errno rather than a generic I/O failure.
 ///
@@ -166,7 +186,10 @@ fn a_node_returning_with_a_duplicate_name_is_refused_not_guessed() {
     let mount = common::MultiMount::new(&cluster);
 
     // Prime the catalog with node 0's copy only.
-    assert_eq!(std::fs::read(mount.at("collide.txt")).unwrap(), b"from-node-0");
+    assert_eq!(
+        std::fs::read(mount.at("collide.txt")).unwrap(),
+        b"from-node-0"
+    );
 
     // Node 1 now presents a *different* file under the same name, as it
     // would after being offline and regrouped.

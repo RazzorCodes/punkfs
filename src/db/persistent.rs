@@ -18,10 +18,14 @@ use crate::core::types::{Availability, FsEntry};
 
 const ENTRIES_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("entries");
 const PEERS_TABLE: TableDefinition<&str, u8> = TableDefinition::new("peer_ids");
+const OWNER_DIRECTORIES_TABLE: TableDefinition<&str, u8> =
+    TableDefinition::new("owner_directories");
 const PATH_TO_INODE_TABLE: TableDefinition<&str, u64> = TableDefinition::new("path_to_inode");
 const INODE_TO_PATH_TABLE: TableDefinition<u64, &str> = TableDefinition::new("inode_to_path");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const NEXT_INODE_KEY: &str = "next_inode";
+const CATALOG_SCHEMA_KEY: &str = "catalog_schema";
+const CATALOG_SCHEMA_VERSION: u64 = 2;
 
 /// Normalize a logical path into a UTF-8 relative key (`""` for root,
 /// `"a/b"` for `/a/b`).
@@ -137,9 +141,9 @@ struct PersistedEntry {
     guid: String,
     kind: PersistedKind,
     node_id: String,
-    /// Additional owners for merged directories.
-    #[serde(default)]
+    /// Owners of the merged directory represented by this row.
     dir_owners: Vec<String>,
+    contributions: Vec<PersistedEntry>,
     available: bool,
     accessed: PersistedTime,
     modified: PersistedTime,
@@ -165,6 +169,7 @@ impl PersistedEntry {
             kind: entry.kind.into(),
             node_id: entry.node_id.clone(),
             dir_owners,
+            contributions: Vec::new(),
             available: entry.availability == Availability::Available,
             accessed: entry.attr.times.accessed.into(),
             modified: entry.attr.times.modified.into(),
@@ -227,27 +232,92 @@ impl PersistedEntry {
 pub(crate) struct CatalogRow {
     pub entry: FsEntry,
     pub directory_owners: Vec<String>,
+    pub contributions: BTreeMap<String, FsEntry>,
+}
+
+impl CatalogRow {
+    pub(crate) fn remove_owner(mut self, owner: &str) -> Option<Self> {
+        self.directory_owners.retain(|id| id != owner);
+        self.contributions.remove(owner);
+        if self.entry.node_id == owner {
+            if let Some(next) = self.contributions.values().next() {
+                self.entry = next.clone();
+            } else {
+                return None;
+            }
+        }
+        Some(self)
+    }
 }
 
 impl From<PersistedEntry> for CatalogRow {
     fn from(record: PersistedEntry) -> Self {
-        let mut directory_owners = record.dir_owners.clone();
-        if record.kind == PersistedKind::Directory
-            && !record.node_id.is_empty()
-            && !directory_owners.contains(&record.node_id)
-        {
-            directory_owners.push(record.node_id.clone());
-        }
+        let directory_owners = record.dir_owners.clone();
+        let contributions = record
+            .contributions
+            .iter()
+            .cloned()
+            .map(PersistedEntry::into_entry)
+            .map(|entry| (entry.node_id.clone(), entry))
+            .collect();
         Self {
             entry: record.into_entry(),
             directory_owners,
+            contributions,
         }
     }
 }
 
 /// Changes to the path and inode indexes committed as a single transaction.
 /// A `None` row is a deletion; new rows already have cache-assigned inodes.
-pub(crate) type CatalogPatch = BTreeMap<String, Option<CatalogRow>>;
+#[derive(Default)]
+pub(crate) struct CatalogPatch {
+    pub rows: BTreeMap<String, Option<CatalogRow>>,
+    pub directories: Vec<(String, String, bool)>,
+}
+
+impl CatalogPatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.directories.is_empty()
+    }
+}
+impl std::ops::Deref for CatalogPatch {
+    type Target = BTreeMap<String, Option<CatalogRow>>;
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+impl std::ops::DerefMut for CatalogPatch {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
+impl FromIterator<(String, Option<CatalogRow>)> for CatalogPatch {
+    fn from_iter<T: IntoIterator<Item = (String, Option<CatalogRow>)>>(iter: T) -> Self {
+        Self {
+            rows: iter.into_iter().collect(),
+            directories: Vec::new(),
+        }
+    }
+}
+impl<const N: usize> From<[(String, Option<CatalogRow>); N]> for CatalogPatch {
+    fn from(rows: [(String, Option<CatalogRow>); N]) -> Self {
+        rows.into_iter().collect()
+    }
+}
+
+fn encode_row(row: &CatalogRow) -> Result<Vec<u8>, redb::Error> {
+    let mut record = PersistedEntry::from_entry(&row.entry, row.directory_owners.clone());
+    record.contributions = row
+        .contributions
+        .values()
+        .map(|entry| PersistedEntry::from_entry(entry, Vec::new()))
+        .collect();
+    serde_json::to_vec(&record).map_err(|error| storage_error(error).into())
+}
 
 fn decode_row(bytes: &[u8]) -> Result<CatalogRow, redb::Error> {
     let record: PersistedEntry = serde_json::from_slice(bytes).map_err(storage_error)?;
@@ -269,14 +339,23 @@ impl PersistentDb {
         {
             std::fs::create_dir_all(parent).map_err(redb::StorageError::Io)?;
         }
+        let existed = path.exists();
         let db = Database::create(path)?;
         let write_txn = db.begin_write()?;
         {
             let _ = write_txn.open_table(ENTRIES_TABLE)?;
             let _ = write_txn.open_table(PEERS_TABLE)?;
+            let _ = write_txn.open_table(OWNER_DIRECTORIES_TABLE)?;
             let _ = write_txn.open_table(PATH_TO_INODE_TABLE)?;
             let _ = write_txn.open_table(INODE_TO_PATH_TABLE)?;
             let mut meta = write_txn.open_table(META_TABLE)?;
+            let schema = meta.get(CATALOG_SCHEMA_KEY)?.map(|value| value.value());
+            if (existed && schema != Some(CATALOG_SCHEMA_VERSION))
+                || schema.is_some_and(|version| version != CATALOG_SCHEMA_VERSION)
+            {
+                return Err(storage_error("incompatible punkfs catalog schema; stop punkfs and use a new catalog database path").into());
+            }
+            meta.insert(CATALOG_SCHEMA_KEY, CATALOG_SCHEMA_VERSION)?;
             let has_next = meta.get(NEXT_INODE_KEY)?.is_some();
             if !has_next {
                 meta.insert(NEXT_INODE_KEY, 2u64)?;
@@ -361,21 +440,46 @@ impl PersistentDb {
                 }
                 entries.remove(rel.as_str())?;
             }
-            for (path, row) in patch {
+            for (path, row) in &patch.rows {
                 let Some(row) = row else { continue };
                 let rel = normalize_rel_path(path);
                 let inode = row.entry.inode;
                 if inode == 0 || i2p.get(inode)?.is_some() {
                     return Err(storage_error("duplicate or invalid inode in catalog patch").into());
                 }
-                let record = PersistedEntry::from_entry(&row.entry, row.directory_owners.clone());
-                let bytes = serde_json::to_vec(&record).map_err(storage_error)?;
+                let bytes = encode_row(row)?;
                 entries.insert(rel.as_str(), bytes.as_slice())?;
                 p2i.insert(rel.as_str(), inode)?;
                 i2p.insert(inode, rel.as_str())?;
                 next = next.max(inode + 1);
+                for contribution in row.contributions.values() {
+                    next = next.max(contribution.inode + 1);
+                }
             }
             meta.insert(NEXT_INODE_KEY, next)?;
+            let mut directories = txn.open_table(OWNER_DIRECTORIES_TABLE)?;
+            for (owner, dir, exists) in &patch.directories {
+                if *exists {
+                    let key = serde_json::to_string(&(owner, dir)).map_err(storage_error)?;
+                    directories.insert(key.as_str(), 1)?;
+                } else {
+                    let mut deleted = Vec::new();
+                    let prefix = format!("{}/", dir.trim_end_matches('/'));
+                    for item in directories.iter()? {
+                        let (key, _) = item?;
+                        let (stored_owner, stored_dir): (String, String) =
+                            serde_json::from_str(key.value()).map_err(storage_error)?;
+                        if stored_owner == *owner
+                            && (stored_dir == *dir || stored_dir.starts_with(&prefix))
+                        {
+                            deleted.push(key.value().to_owned());
+                        }
+                    }
+                    for key in deleted {
+                        directories.remove(key.as_str())?;
+                    }
+                }
+            }
         }
         txn.commit()?;
         Ok(())
@@ -440,6 +544,13 @@ impl PersistentDb {
             let (_, value) = item?;
             let record: PersistedEntry = serde_json::from_slice(value.value())
                 .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
+            if let Some(contribution) = record
+                .contributions
+                .iter()
+                .find(|entry| entry.node_id == owner && entry.guid == guid)
+            {
+                return Ok(Some(contribution.clone().into_entry()));
+            }
             if record.node_id == owner && record.guid == guid {
                 return Ok(Some(record.into_entry()));
             }
@@ -505,86 +616,70 @@ impl PersistentDb {
     /// or allocating a new constant inode if not. Returns the stored entry with
     /// its final inode.
     pub fn upsert_entry(&self, entry: &FsEntry) -> Result<FsEntry, redb::Error> {
-        let rel = normalize_rel_path(&entry.path);
-        let write_txn = self.db.begin_write()?;
         let mut stored = entry.clone();
+        stored.path = to_logical_path(&normalize_rel_path(&entry.path));
+        let previous = self.get_row(&stored.path)?;
+        let mut patch = CatalogPatch::new();
+        let next = self.next_inode()?;
+        let prior = if previous
+            .as_ref()
+            .is_none_or(|row| !row.contributions.contains_key(&stored.node_id))
+            && stored.kind != FsEntryKind::Directory
+            && !stored.guid.is_empty()
         {
-            let mut entries = write_txn.open_table(ENTRIES_TABLE)?;
-            let mut p2i = write_txn.open_table(PATH_TO_INODE_TABLE)?;
-            let mut i2p = write_txn.open_table(INODE_TO_PATH_TABLE)?;
-            let mut meta = write_txn.open_table(META_TABLE)?;
-
-            let mut next_inode = meta
-                .get(NEXT_INODE_KEY)?
-                .map(|v| v.value())
-                .unwrap_or(2)
-                .max(2);
-            let mut existing_inode = p2i.get(rel.as_str())?.map(|v| v.value());
-            // A changed path with the same owner and GUID is a rename, not a
-            // second path binding to the same inode. Directories are handled
-            // explicitly by rename_subtree because they can be merged.
-            if existing_inode.is_none()
-                && entry.kind != FsEntryKind::Directory
-                && !entry.guid.is_empty()
-            {
-                let mut previous = None;
-                for item in entries.iter()? {
-                    let (key, value) = item?;
-                    let record: PersistedEntry = serde_json::from_slice(value.value())
-                        .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                    if record.node_id == entry.node_id
-                        && record.guid == entry.guid
-                        && record.kind != PersistedKind::Directory
-                    {
-                        previous = Some((key.value().to_owned(), record.inode));
-                        break;
-                    }
-                }
-                if let Some((old, inode)) = previous {
-                    entries.remove(old.as_str())?;
-                    p2i.remove(old.as_str())?;
-                    existing_inode = Some(inode);
-                }
+            self.get_by_guid(&stored.node_id, &stored.guid)?
+                .filter(|entry| entry.path != stored.path)
+        } else {
+            None
+        };
+        if let Some(prior) = &prior
+            && prior.path != stored.path
+        {
+            if let Some(row) = self.get_row(&prior.path)? {
+                patch.insert(prior.path.clone(), row.remove_owner(&stored.node_id));
             }
-            stored.inode = if rel.is_empty() {
-                1
-            } else {
-                existing_inode.unwrap_or_else(|| {
-                    let id = next_inode;
-                    next_inode += 1;
-                    id
-                })
-            };
-            next_inode = next_inode.max(stored.inode + 1).max(2);
-
-            let mut dir_owners = Vec::new();
-            let existing_bytes = entries.get(rel.as_str())?.map(|g| g.value().to_vec());
-            if let Some(bytes) = existing_bytes {
-                let prev: PersistedEntry = serde_json::from_slice(&bytes)
-                    .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                if prev.kind == PersistedKind::Directory && entry.kind == FsEntryKind::Directory {
-                    dir_owners = prev.dir_owners;
-                    if !prev.node_id.is_empty() && !dir_owners.contains(&prev.node_id) {
-                        dir_owners.push(prev.node_id);
-                    }
-                }
-            }
-            if entry.kind == FsEntryKind::Directory
-                && !entry.node_id.is_empty()
-                && !dir_owners.contains(&entry.node_id)
-            {
-                dir_owners.push(entry.node_id.clone());
-            }
-
-            let encoded = serde_json::to_vec(&PersistedEntry::from_entry(&stored, dir_owners))
-                .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-
-            entries.insert(rel.as_str(), encoded.as_slice())?;
-            p2i.insert(rel.as_str(), stored.inode)?;
-            i2p.insert(stored.inode, rel.as_str())?;
-            meta.insert(NEXT_INODE_KEY, next_inode)?;
         }
-        write_txn.commit()?;
+        stored.inode = if stored.path == "/" {
+            1
+        } else if let Some(row) = &previous {
+            if row.entry.node_id != stored.node_id
+                && (row.entry.kind != FsEntryKind::Directory
+                    || stored.kind != FsEntryKind::Directory)
+            {
+                row.contributions
+                    .get(&stored.node_id)
+                    .map(|entry| entry.inode)
+                    .or_else(|| prior.as_ref().map(|entry| entry.inode))
+                    .unwrap_or(next)
+            } else {
+                row.entry.inode
+            }
+        } else if let Some(prior) = &prior {
+            prior.inode
+        } else {
+            next
+        };
+        let mut row = previous.unwrap_or_else(|| CatalogRow {
+            entry: stored.clone(),
+            directory_owners: Vec::new(),
+            contributions: BTreeMap::new(),
+        });
+        if row.entry.node_id == stored.node_id {
+            row.entry = stored.clone();
+        }
+        if !stored.node_id.is_empty() {
+            row.contributions
+                .insert(stored.node_id.clone(), stored.clone());
+        }
+        if row.entry.kind == FsEntryKind::Directory
+            && stored.kind == FsEntryKind::Directory
+            && !stored.node_id.is_empty()
+            && !row.directory_owners.contains(&stored.node_id)
+        {
+            row.directory_owners.push(stored.node_id.clone());
+        }
+        patch.insert(stored.path.clone(), Some(row));
+        self.apply_patch(&patch)?;
         Ok(stored)
     }
 
@@ -630,14 +725,18 @@ impl PersistentDb {
             let mut entries = txn.open_table(ENTRIES_TABLE)?;
             let bytes = entries.get(rel.as_str())?.map(|v| v.value().to_vec());
             if let Some(bytes) = bytes {
-                let mut record: PersistedEntry = serde_json::from_slice(&bytes)
-                    .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                if record.kind == PersistedKind::Directory
-                    && !record.dir_owners.iter().any(|id| id == owner)
+                let mut row = decode_row(&bytes)?;
+                if row.entry.kind == FsEntryKind::Directory
+                    && !row.directory_owners.iter().any(|id| id == owner)
                 {
-                    record.dir_owners.push(owner.to_owned());
-                    let value = serde_json::to_vec(&record)
-                        .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
+                    if !row.contributions.contains_key(owner) {
+                        return Err(storage_error(
+                            "cannot add a directory owner without its contribution",
+                        )
+                        .into());
+                    }
+                    row.directory_owners.push(owner.to_owned());
+                    let value = encode_row(&row)?;
                     entries.insert(rel.as_str(), value.as_slice())?;
                 }
             }
@@ -659,28 +758,20 @@ impl PersistentDb {
             let mut i2p = txn.open_table(INODE_TO_PATH_TABLE)?;
             let bytes = entries.get(rel.as_str())?.map(|v| v.value().to_vec());
             if let Some(bytes) = bytes {
-                let mut record: PersistedEntry = serde_json::from_slice(&bytes)
-                    .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                if record.kind == PersistedKind::Directory {
-                    record.dir_owners.retain(|id| id != owner);
-                    if record.node_id == owner {
-                        if let Some(next) = record.dir_owners.first() {
-                            record.node_id = next.clone();
-                        } else {
-                            entries.remove(rel.as_str())?;
-                            p2i.remove(rel.as_str())?;
-                            i2p.remove(record.inode)?;
-                        }
+                let row = decode_row(&bytes)?;
+                let old_inode = row.entry.inode;
+                if let Some(survivor) = row.remove_owner(owner) {
+                    if survivor.entry.inode != old_inode {
+                        i2p.remove(old_inode)?;
+                        p2i.insert(rel.as_str(), survivor.entry.inode)?;
+                        i2p.insert(survivor.entry.inode, rel.as_str())?;
                     }
-                    if record.node_id != owner {
-                        let value = serde_json::to_vec(&record)
-                            .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                        entries.insert(rel.as_str(), value.as_slice())?;
-                    }
-                } else if record.node_id == owner {
+                    let value = encode_row(&survivor)?;
+                    entries.insert(rel.as_str(), value.as_slice())?;
+                } else {
                     entries.remove(rel.as_str())?;
                     p2i.remove(rel.as_str())?;
-                    i2p.remove(record.inode)?;
+                    i2p.remove(old_inode)?;
                 }
             }
         }
@@ -749,6 +840,9 @@ impl PersistentDb {
                 let mut record: PersistedEntry = serde_json::from_slice(&bytes)
                     .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
                 record.rel_path = new_key.clone();
+                for contribution in &mut record.contributions {
+                    contribution.rel_path = new_key.clone();
+                }
                 let encoded = serde_json::to_vec(&record)
                     .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
                 entries.insert(new_key.as_str(), encoded.as_slice())?;
@@ -808,6 +902,9 @@ impl PersistentDb {
                 let mut record: PersistedEntry = serde_json::from_slice(&bytes)
                     .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
                 record.rel_path = swapped.clone();
+                for contribution in &mut record.contributions {
+                    contribution.rel_path = swapped.clone();
+                }
                 let encoded = serde_json::to_vec(&record)
                     .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
                 entries.insert(swapped.as_str(), encoded.as_slice())?;
@@ -829,142 +926,139 @@ impl PersistentDb {
         owner_id: &str,
         snapshot: &[FsEntry],
     ) -> Result<(Vec<FsEntry>, Vec<String>), redb::Error> {
-        let mut present_rel: HashSet<String> = HashSet::new();
-        for entry in snapshot {
-            present_rel.insert(normalize_rel_path(&entry.path));
+        // The catalog writer serializes this snapshot with all queued patches;
+        // publish every resulting index and owner contribution atomically.
+        let original: BTreeMap<_, _> = self
+            .rows_under("/", false)?
+            .into_iter()
+            .map(|row| (row.entry.path.clone(), row))
+            .collect();
+        let mut rows = original.clone();
+        let present: HashSet<_> = snapshot.iter().map(|entry| entry.path.clone()).collect();
+        let mut renamed = HashMap::new();
+        for (path, row) in &original {
+            if path == "/" || present.contains(path) {
+                continue;
+            }
+            let old = row.contributions.get(owner_id);
+            if old.is_none() && !row.directory_owners.iter().any(|owner| owner == owner_id) {
+                continue;
+            }
+            let survivor = row.clone().remove_owner(owner_id);
+            if let Some(old) =
+                old.filter(|entry| entry.kind != FsEntryKind::Directory && !entry.guid.is_empty())
+                && survivor
+                    .as_ref()
+                    .is_none_or(|remaining| remaining.entry.inode != old.inode)
+            {
+                renamed.insert(old.guid.clone(), old.inode);
+            }
+            if survivor.is_none() {
+                rows.remove(path);
+            } else if let Some(survivor) = survivor {
+                rows.insert(path.clone(), survivor);
+            }
         }
-
-        let write_txn = self.db.begin_write()?;
+        let mut next_inode = self.next_inode()?;
         let mut stored_entries = Vec::with_capacity(snapshot.len());
         let mut conflicts = Vec::new();
-        {
-            let mut entries = write_txn.open_table(ENTRIES_TABLE)?;
-            let mut p2i = write_txn.open_table(PATH_TO_INODE_TABLE)?;
-            let mut i2p = write_txn.open_table(INODE_TO_PATH_TABLE)?;
-            let mut meta = write_txn.open_table(META_TABLE)?;
-            let mut next_inode = meta
-                .get(NEXT_INODE_KEY)?
-                .map(|v| v.value())
-                .unwrap_or(2)
-                .max(2);
-
-            // Record identities before deleting stale paths so a missed rename
-            // can retain its local inode after a restart or reconnect.
-            let mut renamed_inodes = HashMap::new();
-            let mut stale = Vec::new();
-            for item in entries.iter()? {
-                let (key, value) = item?;
-                if key.value().is_empty() || present_rel.contains(key.value()) {
-                    continue;
-                }
-                let record: PersistedEntry = serde_json::from_slice(value.value())
-                    .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                if record.node_id == owner_id || record.dir_owners.iter().any(|id| id == owner_id) {
-                    if record.node_id == owner_id
-                        && record.kind != PersistedKind::Directory
-                        && !record.guid.is_empty()
-                    {
-                        renamed_inodes.insert(record.guid.clone(), record.inode);
-                    }
-                    stale.push((key.value().to_owned(), record));
-                }
-            }
-            for (key, mut record) in stale {
-                if record.kind == PersistedKind::Directory {
-                    record.dir_owners.retain(|id| id != owner_id);
-                    if record.node_id == owner_id {
-                        if let Some(next) = record.dir_owners.first() {
-                            record.node_id = next.clone();
-                        } else {
-                            entries.remove(key.as_str())?;
-                            p2i.remove(key.as_str())?;
-                            i2p.remove(record.inode)?;
-                            continue;
-                        }
-                    }
-                    let encoded = serde_json::to_vec(&record)
-                        .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                    entries.insert(key.as_str(), encoded.as_slice())?;
-                } else if record.node_id == owner_id {
-                    p2i.remove(key.as_str())?;
-                    i2p.remove(record.inode)?;
-                    entries.remove(key.as_str())?;
-                }
-            }
-
-            for entry in snapshot {
-                let rel = normalize_rel_path(&entry.path);
-                let existing_bytes = entries.get(rel.as_str())?.map(|g| g.value().to_vec());
-                let mut dir_owners = Vec::new();
-                let mut replaced_inode = None;
-                if let Some(bytes) = existing_bytes {
-                    let prev: PersistedEntry = serde_json::from_slice(&bytes)
-                        .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                    if prev.node_id != owner_id {
-                        if prev.kind == PersistedKind::Directory
-                            && entry.kind == FsEntryKind::Directory
-                        {
-                            dir_owners = prev.dir_owners;
-                            if !prev.node_id.is_empty() && !dir_owners.contains(&prev.node_id) {
-                                dir_owners.push(prev.node_id);
-                            }
-                            if !dir_owners.contains(&owner_id.to_owned()) {
-                                dir_owners.push(owner_id.to_owned());
-                            }
-                        } else {
-                            // Rule #2: two nodes cannot own the same file path.
-                            conflicts.push(to_logical_path(&rel));
-                            continue;
-                        }
-                    } else if entry.kind != FsEntryKind::Directory
-                        && prev.kind != PersistedKind::Directory
-                        && !prev.guid.is_empty()
-                        && !entry.guid.is_empty()
-                        && prev.guid != entry.guid
-                    {
-                        // A different stable identity at the same path is a
-                        // replacement, not the old inode being resurrected.
-                        replaced_inode = Some(prev.inode);
-                    } else if entry.kind == FsEntryKind::Directory {
-                        dir_owners = prev.dir_owners;
-                        if !dir_owners.contains(&owner_id.to_owned()) {
-                            dir_owners.push(owner_id.to_owned());
-                        }
-                    }
-                } else if entry.kind == FsEntryKind::Directory && !owner_id.is_empty() {
-                    dir_owners.push(owner_id.to_owned());
-                }
-
-                if let Some(inode) = replaced_inode {
-                    p2i.remove(rel.as_str())?;
-                    i2p.remove(inode)?;
-                }
-                let existing_inode = p2i.get(rel.as_str())?.map(|v| v.value());
-                let mut stored = entry.clone();
-                stored.inode = if rel.is_empty() {
-                    1
-                } else {
-                    existing_inode.unwrap_or_else(|| {
-                        renamed_inodes.remove(&entry.guid).unwrap_or_else(|| {
-                            let id = next_inode;
+        for entry in snapshot {
+            let mut stored = entry.clone();
+            let existing = rows.get(&entry.path).cloned();
+            let replacement = existing.as_ref().is_some_and(|row| {
+                row.entry.node_id == owner_id
+                    && row.entry.kind != FsEntryKind::Directory
+                    && entry.kind != FsEntryKind::Directory
+                    && !row.entry.guid.is_empty()
+                    && !entry.guid.is_empty()
+                    && row.entry.guid != entry.guid
+                    && row.contributions.keys().all(|owner| owner == owner_id)
+            });
+            stored.inode = if entry.path == "/" {
+                1
+            } else if replacement {
+                let inode = next_inode;
+                next_inode += 1;
+                inode
+            } else if let Some(row) = &existing {
+                if row.entry.node_id != owner_id
+                    && (row.entry.kind != FsEntryKind::Directory
+                        || entry.kind != FsEntryKind::Directory)
+                {
+                    row.contributions
+                        .get(owner_id)
+                        .map(|entry| entry.inode)
+                        .or_else(|| renamed.remove(&entry.guid))
+                        .unwrap_or_else(|| {
+                            let inode = next_inode;
                             next_inode += 1;
-                            id
+                            inode
                         })
-                    })
-                };
-                next_inode = next_inode.max(stored.inode + 1).max(2);
-
-                let encoded = serde_json::to_vec(&PersistedEntry::from_entry(&stored, dir_owners))
-                    .map_err(|e| redb::StorageError::Io(std::io::Error::other(e)))?;
-                entries.insert(rel.as_str(), encoded.as_slice())?;
-                p2i.insert(rel.as_str(), stored.inode)?;
-                i2p.insert(stored.inode, rel.as_str())?;
-                stored_entries.push(stored);
+                } else {
+                    row.entry.inode
+                }
+            } else {
+                renamed.remove(&entry.guid).unwrap_or_else(|| {
+                    let inode = next_inode;
+                    next_inode += 1;
+                    inode
+                })
+            };
+            next_inode = next_inode.max(stored.inode + 1);
+            let mut row = existing.unwrap_or_else(|| CatalogRow {
+                entry: stored.clone(),
+                directory_owners: Vec::new(),
+                contributions: BTreeMap::new(),
+            });
+            row.contributions
+                .insert(owner_id.to_owned(), stored.clone());
+            if row.entry.node_id == owner_id {
+                row.entry = stored.clone();
+            } else if row.entry.kind != FsEntryKind::Directory
+                || stored.kind != FsEntryKind::Directory
+            {
+                conflicts.push(entry.path.clone());
             }
-
-            meta.insert(NEXT_INODE_KEY, next_inode)?;
+            if row.entry.kind == FsEntryKind::Directory && stored.kind == FsEntryKind::Directory {
+                if !row.entry.node_id.is_empty()
+                    && !row.directory_owners.contains(&row.entry.node_id)
+                {
+                    row.directory_owners.push(row.entry.node_id.clone());
+                }
+                if !row.directory_owners.iter().any(|owner| owner == owner_id) {
+                    row.directory_owners.push(owner_id.to_owned());
+                }
+            }
+            rows.insert(entry.path.clone(), row);
+            stored_entries.push(stored);
         }
-        write_txn.commit()?;
+        let mut patch = CatalogPatch::new();
+        // A startup snapshot is a complete scan of the local owner's tree.
+        patch
+            .directories
+            .push((owner_id.to_owned(), "/".to_owned(), false));
+        patch
+            .directories
+            .push((owner_id.to_owned(), "/".to_owned(), true));
+        for entry in snapshot
+            .iter()
+            .filter(|entry| entry.kind == FsEntryKind::Directory)
+        {
+            patch
+                .directories
+                .push((owner_id.to_owned(), entry.path.clone(), true));
+        }
+        for path in original.keys().filter(|path| !rows.contains_key(*path)) {
+            patch.insert(path.clone(), None);
+        }
+        for (path, row) in rows {
+            if original.get(&path) != Some(&row) {
+                patch.insert(path, Some(row));
+            }
+        }
+        if !patch.is_empty() {
+            self.apply_patch(&patch)?;
+        }
         Ok((stored_entries, conflicts))
     }
 }

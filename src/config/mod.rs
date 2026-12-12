@@ -82,7 +82,7 @@ fn initialize(
     })
 }
 
-pub const DEFAULT_CACHE_TTL_MS: u64 = 30_000;
+pub const DEFAULT_CACHE_TTL_MS: u64 = 5_000;
 pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

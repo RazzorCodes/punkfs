@@ -759,6 +759,7 @@ impl Filesystem for Fs {
         };
         match result {
             Ok(()) => {
+                operation.store.mutation_inode_in(&operation.context, ino.0);
                 operation.complete("setxattr", None, None);
                 reply.ok()
             }
@@ -812,6 +813,7 @@ impl Filesystem for Fs {
         });
         match result {
             Ok(()) => {
+                operation.store.mutation_inode_in(&operation.context, ino.0);
                 operation.complete("removexattr", None, None);
                 reply.ok()
             }

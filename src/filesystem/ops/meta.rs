@@ -138,8 +138,8 @@ pub(crate) fn unlink_decision(
 
 /// Remove the empty directory `parent`/`name`.
 ///
-/// The emptiness check is a fast local rejection; the backend enforces it
-/// authoritatively.
+/// Validate the merged directory directly before rejecting a nonempty one;
+/// the backend also enforces its own emptiness authoritatively.
 pub(crate) fn rmdir_decision(
     store: &dyn StoreApi,
     ctx: &crate::telemetry::OperationContext,
@@ -150,7 +150,11 @@ pub(crate) fn rmdir_decision(
     let path = helpers::child_path(&parent_path, name)?;
 
     ctx.observe_path(&path);
-    if store.catalog_path_in(ctx, &path)?.is_some() && !store.list_in(ctx, &path)?.is_empty() {
+    if store
+        .catalog_path_in(ctx, &path)?
+        .is_some_and(|entry| entry.kind == crate::core::types::FsEntryKind::Directory)
+        && !store.list_direct_in(ctx, &path)?.is_empty()
+    {
         return Err(OpError::NotEmpty);
     }
     Ok(store.rmdir_in(ctx, &path)?)
@@ -187,6 +191,9 @@ pub(crate) fn rename_decision(
     ctx.observe_path(&old_path);
     ctx.observe_destination(&new_path);
 
+    // Mutation routing must not use an unvalidated browsing snapshot.
+    store.ensure_listed_direct_in(ctx, &old_parent)?;
+
     // A file keeps the node that holds its bytes; moving it elsewhere would
     // mean copying, which is not a rename. Directories are exempt: their
     // handling is unchanged from before multi-node support.
@@ -197,12 +204,12 @@ pub(crate) fn rename_decision(
     helpers::observe_entry(ctx, &source);
     if source.kind != FsEntryKind::Directory || flags.contains(RenameFlags::RENAME_EXCHANGE) {
         if flags.contains(RenameFlags::RENAME_EXCHANGE) {
-            store.ensure_listed_in(ctx, &new_parent)?;
+            store.ensure_listed_direct_in(ctx, &new_parent)?;
             if store.has_conflict(&old_path) || store.has_conflict(&new_path) {
                 return Err(OpError::Local(libc::EIO));
             }
         } else {
-            let _ = store.ensure_listed_in(ctx, &new_parent);
+            let _ = store.ensure_listed_direct_in(ctx, &new_parent);
         }
         let owner = source.node_id;
         match store
@@ -266,6 +273,9 @@ pub(crate) fn setattr(
         bkuptime,
         flags,
     );
+    if result.is_ok() {
+        fs.store.mutation_inode_in(&fs.context, ino.0);
+    }
     match result.and_then(|attr| fs.mount_attr(attr)) {
         Ok(attr) => {
             fs.complete("setattr", None, None);

@@ -35,9 +35,9 @@ use crate::store::StoreApi;
 ///
 /// Behaviour:
 /// - An unknown `parent` is `ENOENT`.
-/// - For a normal name the parent's listing is refreshed from the server
-///   first; a failed fetch is swallowed so lookups keep working from the
-///   cached listing.
+/// - For a normal name the parent's listing is validated, reusing a fresh
+///   complete cache entry when available. A failed fetch falls back to the
+///   last known listing.
 /// - A name not present in the listing is `ENOENT`.
 /// - A non-UTF8 name is `EINVAL`.
 pub(crate) fn lookup_decision(
@@ -73,7 +73,10 @@ pub(crate) fn lookup_decision(
         && entry.kind == crate::core::types::FsEntryKind::File
         && entry.node_id != store.node_id()
     {
-        store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr)
+        match store.fresh_attr_in(ctx, &entry.path)? {
+            Some(attr) => attr,
+            None => store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr),
+        }
     } else {
         entry.attr
     };
@@ -85,9 +88,8 @@ pub(crate) fn lookup_decision(
 
 /// Attributes of an inode.
 ///
-/// The server is asked first so `stat` reflects reality (a remote write
-/// changes size/mtime); if that fails we fall back to the cached entry,
-/// which is what keeps an offline directory usable.
+/// A fresh cached attribute is reused; otherwise the owner is asked. If
+/// that fails, the last known entry keeps offline browsing usable.
 pub(crate) fn getattr_decision(
     store: &dyn StoreApi,
     ctx: &crate::telemetry::OperationContext,
@@ -100,7 +102,10 @@ pub(crate) fn getattr_decision(
     if store.has_conflict(&entry.path) {
         return Err(OpError::Local(libc::EIO));
     }
-    let attr = store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr);
+    let attr = match store.fresh_attr_in(ctx, &entry.path)? {
+        Some(attr) => attr,
+        None => store.refresh_in(ctx, &entry.path).unwrap_or(entry.attr),
+    };
     Ok(helpers::attr_from(ino, &attr, uid, gid))
 }
 

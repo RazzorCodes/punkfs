@@ -26,10 +26,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node = FsNode {
         node_id: config.node_id,
     };
-    let store = std::sync::Arc::new(punkfs::Store::new_local(
+    let store = std::sync::Arc::new(punkfs::Store::new_local_with_cache(
         &config.peers,
         node,
         &config.mountpoint,
+        &config.db_path,
+        config.cache_ttl,
+        config.cache_max_entries,
     )?);
     let _session = PunkFs::mount(
         &config.mountpoint,

@@ -56,6 +56,35 @@ fn functional_unresponsive_peers_do_not_block_a_healthy_listing() {
 }
 
 #[test]
+fn functional_missing_peer_directory_removes_only_that_peers_children() {
+    let first = TestServer::empty();
+    let second = TestServer::empty();
+    fs::create_dir(first.root.path().join("shared")).unwrap();
+    fs::create_dir(second.root.path().join("shared")).unwrap();
+    first.seed("shared/first", b"one");
+    second.seed("shared/second", b"two");
+    let store = Store::new_nodes(
+        &[
+            ("first".into(), first.url.clone()),
+            ("second".into(), second.url.clone()),
+        ],
+        FsNode {
+            node_id: "reader".into(),
+        },
+    )
+    .unwrap();
+    let ctx = punkfs::telemetry::OperationContext::new();
+    store.ensure_listed_in(&ctx, "/shared").unwrap();
+    assert!(store.get_inode("/shared/first").is_some());
+    assert!(store.get_inode("/shared/second").is_some());
+
+    fs::remove_dir_all(first.root.path().join("shared")).unwrap();
+    store.ensure_listed_in(&ctx, "/shared").unwrap();
+    assert!(store.get_inode("/shared/first").is_none());
+    assert!(store.get_inode("/shared/second").is_some());
+}
+
+#[test]
 fn functional_backing_rejects_writes_for_a_different_owner() {
     use punkfs::punk_fs::WriteFileRequest;
     use punkfs::punk_fs::punk_fs_client::PunkFsClient;
@@ -203,4 +232,40 @@ fn functional_grpc_backing_exposes_symlinks_without_following_them() {
         fs::read(outside.path().join("private")).unwrap(),
         b"unchanged"
     );
+}
+
+#[test]
+fn local_only_store_uses_configured_freshness_and_revalidates_after_expiry() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("first"), b"a").unwrap();
+    let store = Store::new_local_with_cache(
+        &[],
+        FsNode {
+            node_id: "local".into(),
+        },
+        root.path(),
+        &state.path().join("catalog.redb"),
+        Duration::from_millis(300),
+        32,
+    )
+    .unwrap();
+    let ctx = punkfs::telemetry::OperationContext::new();
+    let names = || {
+        store
+            .list_in(&ctx, "/")
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), vec!["first"]);
+    fs::write(root.path().join("second"), b"b").unwrap();
+    assert_eq!(
+        names(),
+        vec!["first"],
+        "the existing listing is still fresh"
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(names(), vec!["first", "second"]);
 }

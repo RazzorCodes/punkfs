@@ -150,3 +150,36 @@ fn database_initializer_opens_persists_and_reports_open_errors() {
     assert!(punkfs::db::open(&path).is_ok());
     assert!(punkfs::db::open(dir.path()).is_err());
 }
+
+#[test]
+fn incompatible_catalog_is_rejected_without_deleting_or_rewriting_it() {
+    use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.redb");
+    let db = Database::create(&path).unwrap();
+    let txn = db.begin_write().unwrap();
+    {
+        let mut meta = txn
+            .open_table(TableDefinition::<&str, u64>::new("meta"))
+            .unwrap();
+        meta.insert("next_inode", 42).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    let error = match punkfs::db::persistent::PersistentDb::open(&path) {
+        Ok(_) => panic!("unversioned database must not be opened"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("incompatible punkfs catalog schema"),
+        "{error}"
+    );
+    assert!(path.exists());
+    let db = Database::create(&path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let meta = txn
+        .open_table(TableDefinition::<&str, u64>::new("meta"))
+        .unwrap();
+    assert_eq!(meta.get("next_inode").unwrap().unwrap().value(), 42);
+    assert!(meta.get("catalog_schema").unwrap().is_none());
+}

@@ -73,8 +73,15 @@ impl NodeStatus {
 pub enum ListingOutcome {
     /// The node answered; `children` is authoritative for its own entries.
     Answered(Vec<FsEntry>),
+    /// The node answered that the directory does not exist.
+    Missing,
     /// The node could not be reached; its cached entries stay.
     Unreachable,
+}
+
+struct FreshDirectory {
+    validated_at: Instant,
+    children: Vec<String>,
 }
 
 pub struct MetadataCache {
@@ -89,10 +96,16 @@ pub struct MetadataCache {
     // inode and GUID lookups.
     pending: BTreeMap<String, (u64, Option<CatalogRow>)>,
     memory_directory_owners: HashMap<String, Vec<String>>,
+    memory_contributions: HashMap<String, BTreeMap<String, FsEntry>>,
     ttl: Option<Duration>,
     max_entries: Option<usize>,
     cached_at: HashMap<String, Instant>,
+    // Earliest possible expiry of a non-root resident entry. This is only a
+    // hint: removal or revalidation may leave it earlier than necessary.
+    next_expiry: Option<Instant>,
     last_used: HashMap<String, Instant>,
+    fresh_directories: HashMap<String, FreshDirectory>,
+    fresh_attributes: HashMap<String, Instant>,
     persistence_error: Option<String>,
 }
 
@@ -123,10 +136,14 @@ impl MetadataCache {
             writer: None,
             pending: BTreeMap::new(),
             memory_directory_owners: HashMap::new(),
+            memory_contributions: HashMap::new(),
             ttl: None,
             max_entries: None,
             cached_at: HashMap::new(),
+            next_expiry: None,
             last_used: HashMap::new(),
+            fresh_directories: HashMap::new(),
+            fresh_attributes: HashMap::new(),
             persistence_error: None,
         };
         cache.emit(
@@ -165,12 +182,14 @@ impl MetadataCache {
         let now = Instant::now();
         for entry in loaded {
             if self.entries.iter().all(|e| e.path != entry.path) {
-                self.cached_at.insert(entry.path.clone(), now);
+                self.record_cached_at(&entry.path, now);
                 self.last_used.insert(entry.path.clone(), now);
                 self.entries.push(entry);
             }
         }
         self.evict_excess();
+        // Entries admitted before a TTL was configured need a deadline too.
+        self.next_expiry = self.next_entry_expiry();
         Ok(())
     }
 
@@ -211,7 +230,10 @@ impl MetadataCache {
         self.reap_committed();
         self.entries.clear();
         self.cached_at.clear();
+        self.next_expiry = None;
         self.last_used.clear();
+        self.fresh_directories.clear();
+        self.fresh_attributes.clear();
         let next = self
             .db
             .as_ref()
@@ -257,8 +279,12 @@ impl MetadataCache {
     /// constant local inodes on cache misses.
     pub fn prune_expired(&mut self) {
         self.reap_committed();
+        self.evict_excess();
+        let now = Instant::now();
+        if self.next_expiry.is_none_or(|next| now < next) {
+            return;
+        }
         if let Some(ttl) = self.ttl {
-            let now = Instant::now();
             let expired: HashSet<String> = self
                 .entries
                 .iter()
@@ -266,7 +292,7 @@ impl MetadataCache {
                 .filter(|e| {
                     self.cached_at
                         .get(&e.path)
-                        .is_some_and(|at| now.saturating_duration_since(*at) > ttl)
+                        .is_some_and(|at| now.saturating_duration_since(*at) >= ttl)
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -275,10 +301,188 @@ impl MetadataCache {
                 for path in expired {
                     self.cached_at.remove(&path);
                     self.last_used.remove(&path);
+                    self.invalidate_evicted(&path);
                 }
             }
         }
-        self.evict_excess();
+        let ttl = self.ttl;
+        self.fresh_attributes.retain(|path, at| {
+            self.cached_at.contains_key(path) && ttl.is_some_and(|ttl| at.elapsed() < ttl)
+        });
+        self.next_expiry = self.next_entry_expiry();
+    }
+
+    fn next_entry_expiry(&self) -> Option<Instant> {
+        self.ttl.and_then(|ttl| {
+            self.entries
+                .iter()
+                .filter(|entry| entry.path != "/")
+                .filter_map(|entry| self.cached_at.get(&entry.path))
+                .filter_map(|at| at.checked_add(ttl))
+                .min()
+        })
+    }
+
+    fn record_cached_at(&mut self, path: &str, at: Instant) {
+        self.cached_at.insert(path.to_owned(), at);
+        if path != "/"
+            && let Some(expiry) = self.ttl.and_then(|ttl| at.checked_add(ttl))
+        {
+            self.next_expiry = Some(self.next_expiry.map_or(expiry, |old| old.min(expiry)));
+        }
+    }
+
+    fn invalidate_evicted(&mut self, path: &str) {
+        let parent = path
+            .rsplit_once('/')
+            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+            .unwrap_or("/");
+        self.fresh_directories.remove(parent);
+        self.fresh_attributes.remove(path);
+    }
+
+    pub(crate) fn directory_is_fresh(&mut self, ctx: &OperationContext, dir: &str) -> bool {
+        self.prune_expired();
+        let fresh = self
+            .ttl
+            .zip(self.fresh_directories.get(dir))
+            .is_some_and(|(ttl, snapshot)| snapshot.validated_at.elapsed() < ttl);
+        if fresh {
+            self.emit(
+                Some(ctx),
+                Severity::Debug,
+                "listing_cache",
+                "fresh directory cache hit",
+                &[],
+            );
+        }
+        fresh
+    }
+
+    /// A directory is reusable only while every recorded child is resident.
+    pub(crate) fn fresh_children(
+        &mut self,
+        ctx: &OperationContext,
+        dir: &str,
+    ) -> Option<Vec<FsEntry>> {
+        if !self.directory_is_fresh(ctx, dir) {
+            return None;
+        }
+        let snapshot = self.fresh_directories.get(dir)?;
+        let by_path: HashMap<_, _> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry))
+            .collect();
+        snapshot
+            .children
+            .iter()
+            .map(|path| by_path.get(path.as_str()).map(|entry| (*entry).clone()))
+            .collect()
+    }
+
+    /// Promote a complete authoritative listing; redb hydration alone never calls this.
+    pub(crate) fn mark_directory_fresh(
+        &mut self,
+        ctx: &OperationContext,
+        dir: &str,
+        now: Instant,
+    ) -> Result<(), String> {
+        if self.ttl.is_none_or(|ttl| now.elapsed() >= ttl) {
+            return Ok(());
+        }
+        let rows = self.rows_under(Some(ctx), dir, true)?;
+        let children: Vec<_> = rows.keys().cloned().collect();
+        // A partial directory is not a valid listing. Do not overfill the
+        // bounded cache just to discover that it cannot hold this snapshot.
+        if self.max_entries.is_some_and(|max| children.len() + 1 > max) {
+            return Ok(());
+        }
+        for row in rows.into_values() {
+            let path = row.entry.path.clone();
+            if self.get_entry_by_path(&path).is_none() {
+                self.entries.push(row.entry);
+            }
+            self.record_cached_at(&path, now);
+            self.last_used.insert(path.clone(), now);
+            self.fresh_attributes.insert(path, now);
+            self.evict_excess();
+        }
+        self.fresh_directories
+            .retain(|_, snapshot| snapshot.validated_at.elapsed() < self.ttl.unwrap());
+        if let Some(max) = self.max_entries {
+            while self.fresh_directories.len() >= max {
+                if let Some(oldest) = self
+                    .fresh_directories
+                    .iter()
+                    .min_by_key(|(_, snapshot)| snapshot.validated_at)
+                    .map(|(dir, _)| dir.clone())
+                {
+                    self.fresh_directories.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        if children
+            .iter()
+            .all(|path| self.get_entry_by_path(path).is_some())
+        {
+            self.fresh_directories.insert(
+                dir.to_owned(),
+                FreshDirectory {
+                    validated_at: now,
+                    children,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fresh_attribute(
+        &mut self,
+        ctx: &OperationContext,
+        path: &str,
+    ) -> Option<FileAttrData> {
+        self.prune_expired();
+        let ttl = self.ttl?;
+        if self.fresh_attributes.get(path)?.elapsed() >= ttl {
+            return None;
+        }
+        let attr = self.get_entry_by_path(path)?.attr.clone();
+        self.emit(
+            Some(ctx),
+            Severity::Debug,
+            "attribute_cache",
+            "fresh attribute cache hit",
+            &[],
+        );
+        Some(attr)
+    }
+
+    pub(crate) fn mark_attribute_fresh(&mut self, path: &str, attr: &FileAttrData, now: Instant) {
+        if self.ttl.is_none_or(|ttl| now.elapsed() >= ttl) {
+            return;
+        }
+        if self
+            .get_entry_by_path(path)
+            .is_some_and(|entry| entry.attr == *attr)
+        {
+            self.record_cached_at(path, now);
+            self.fresh_attributes.insert(path.to_owned(), now);
+        }
+    }
+
+    pub(crate) fn invalidate_fresh_directory(&mut self, dir: &str) {
+        self.fresh_directories.remove(dir);
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        self.fresh_attributes
+            .retain(|path, _| !path.starts_with(&prefix));
+    }
+
+    pub(crate) fn invalidate_all_fresh(&mut self) {
+        self.fresh_directories.clear();
+        self.fresh_attributes.clear();
     }
 
     fn evict_excess(&mut self) {
@@ -299,12 +503,15 @@ impl MetadataCache {
         for path in evicted {
             self.cached_at.remove(&path);
             self.last_used.remove(&path);
+            self.invalidate_evicted(&path);
         }
     }
 
     fn touch_mem(&mut self, path: &str) {
         let now = Instant::now();
-        self.cached_at.entry(path.to_owned()).or_insert(now);
+        if !self.cached_at.contains_key(path) {
+            self.record_cached_at(path, now);
+        }
         self.last_used.insert(path.to_owned(), now);
     }
 
@@ -316,16 +523,6 @@ impl MetadataCache {
         if let Some((_, row)) = self.pending.get(path) {
             return Ok(row.clone());
         }
-        // Only directories need owner data in addition to the hot entry.
-        if let Some(entry) = self
-            .get_entry_by_path(path)
-            .filter(|entry| entry.kind != FsEntryKind::Directory)
-        {
-            return Ok(Some(CatalogRow {
-                entry: entry.clone(),
-                directory_owners: Vec::new(),
-            }));
-        }
         let mut row = if let Some(db) = &self.db {
             db.get_row(path)
                 .map_err(|error| self.read_error(ctx, "lookup_path", error))?
@@ -333,14 +530,25 @@ impl MetadataCache {
             None
         };
         if let Some(resident) = self.get_entry_by_path(path) {
-            row = Some(CatalogRow {
-                entry: resident.clone(),
-                directory_owners: row.map(|r| r.directory_owners).unwrap_or_else(|| {
+            let directory_owners = row
+                .as_ref()
+                .map(|r| r.directory_owners.clone())
+                .unwrap_or_else(|| {
                     self.memory_directory_owners
                         .get(path)
                         .cloned()
                         .unwrap_or_default()
-                }),
+                });
+            let contributions = row.map(|r| r.contributions).unwrap_or_else(|| {
+                self.memory_contributions
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            row = Some(CatalogRow {
+                entry: resident.clone(),
+                directory_owners,
+                contributions,
             });
         }
         Ok(row)
@@ -399,6 +607,27 @@ impl MetadataCache {
     ) -> Result<Option<FsEntry>, String> {
         if guid.is_empty() {
             return Ok(None);
+        }
+        if let Some(entry) = self
+            .pending
+            .values()
+            .filter_map(|(_, row)| row.as_ref())
+            .filter_map(|row| row.contributions.get(owner))
+            .find(|entry| entry.guid == guid)
+            .cloned()
+        {
+            return Ok(Some(entry));
+        }
+        if self.db.is_none() {
+            if let Some(entry) = self
+                .memory_contributions
+                .values()
+                .filter_map(|entries| entries.get(owner))
+                .find(|entry| entry.guid == guid)
+                .cloned()
+            {
+                return Ok(Some(entry));
+            }
         }
         if let Some(entry) = self
             .pending
@@ -466,6 +695,9 @@ impl MetadataCache {
 
     fn warm(&mut self, entry: Option<&FsEntry>) {
         if let Some(entry) = entry {
+            // A disk-hydrated row begins a new residency interval, but does
+            // not become fresh until it is validated with the owner.
+            self.record_cached_at(&entry.path, Instant::now());
             self.touch_mem(&entry.path);
             self.entries.push(entry.clone());
             self.evict_excess();
@@ -527,6 +759,11 @@ impl MetadataCache {
                             .get(&entry.path)
                             .cloned()
                             .unwrap_or_default(),
+                        contributions: self
+                            .memory_contributions
+                            .get(&entry.path)
+                            .cloned()
+                            .unwrap_or_default(),
                     },
                 );
             }
@@ -566,16 +803,29 @@ impl MetadataCache {
             }
         }
         self.entries.retain(|e| !patch.contains_key(&e.path));
+        for path in patch.keys() {
+            let parent = path
+                .rsplit_once('/')
+                .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+                .unwrap_or("/");
+            self.fresh_directories.remove(parent);
+            self.fresh_attributes.remove(path);
+        }
         for (path, row) in patch.iter() {
             self.cached_at.remove(path);
             self.last_used.remove(path);
             self.memory_directory_owners.remove(path);
+            self.memory_contributions.remove(path);
             if let Some(row) = row {
                 self.touch_mem(path);
                 self.entries.push(row.entry.clone());
                 if self.db.is_none() && !row.directory_owners.is_empty() {
                     self.memory_directory_owners
                         .insert(path.clone(), row.directory_owners.clone());
+                }
+                if self.db.is_none() && !row.contributions.is_empty() {
+                    self.memory_contributions
+                        .insert(path.clone(), row.contributions.clone());
                 }
             }
         }
@@ -732,9 +982,16 @@ impl MetadataCache {
             }
             add_owner(&mut directory_owners, &entry.node_id);
         }
+        let mut contributions = same_path
+            .map(|r| r.contributions.clone())
+            .unwrap_or_default();
+        if !entry.node_id.is_empty() {
+            contributions.insert(entry.node_id.clone(), entry.clone());
+        }
         CatalogRow {
             entry,
             directory_owners,
+            contributions,
         }
     }
 
@@ -802,14 +1059,37 @@ impl MetadataCache {
             return;
         }
         if let Ok(Some(row)) = self.current_row(Some(ctx), &path) {
+            let is_directory = row
+                .contributions
+                .get(owner)
+                .map(|entry| entry.kind == FsEntryKind::Directory)
+                .unwrap_or_else(|| {
+                    row.entry.node_id == owner && row.entry.kind == FsEntryKind::Directory
+                        || row.directory_owners.iter().any(|id| id == owner)
+                });
+            let mut patch = CatalogPatch::new();
             let survivor = remove_owner(row.clone(), owner);
-            if survivor.as_ref() != Some(&row)
-                && self.apply(
-                    ctx,
-                    "remove",
-                    CatalogPatch::from([(path.to_owned(), survivor)]),
-                )
-            {
+            if survivor.as_ref() != Some(&row) {
+                patch.insert(path.clone(), survivor);
+            }
+            if is_directory {
+                patch
+                    .directories
+                    .push((owner.to_owned(), path.clone(), false));
+                let Ok(descendants) = self.rows_under(Some(ctx), &path, false) else {
+                    return;
+                };
+                for (child, row) in descendants {
+                    if child == path {
+                        continue;
+                    }
+                    let survivor = remove_owner(row.clone(), owner);
+                    if survivor.as_ref() != Some(&row) {
+                        patch.insert(child, survivor);
+                    }
+                }
+            }
+            if self.apply(ctx, "remove", patch) {
                 self.emit(
                     Some(ctx),
                     Severity::Debug,
@@ -857,6 +1137,7 @@ impl MetadataCache {
                 .any(|row| {
                     (!row.entry.node_id.is_empty() && row.entry.node_id != owner)
                         || row.directory_owners.iter().any(|id| id != owner)
+                        || row.contributions.keys().any(|id| id != owner)
                 })
             {
                 return Ok(false);
@@ -897,10 +1178,26 @@ impl MetadataCache {
             .chain(target.keys())
             .map(|p| (p.clone(), None))
             .collect();
+        for (path, rows) in [(old, &source), (new, &target)] {
+            let mut owners = HashSet::new();
+            for row in rows.values() {
+                if !row.entry.node_id.is_empty() {
+                    owners.insert(row.entry.node_id.clone());
+                }
+                owners.extend(row.directory_owners.iter().cloned());
+                owners.extend(row.contributions.keys().cloned());
+            }
+            for owner in owners {
+                patch.directories.push((owner, path.to_owned(), false));
+            }
+        }
         let mut move_rows = |rows: BTreeMap<String, CatalogRow>, from: &str, to: &str| {
             for (path, mut row) in rows {
                 let next = format!("{to}{}", &path[from.len()..]);
                 row.entry.path = next.clone();
+                for contribution in row.contributions.values_mut() {
+                    contribution.path = next.clone();
+                }
                 patch.insert(next, Some(row));
             }
         };
@@ -988,6 +1285,28 @@ impl MetadataCache {
         };
         let mut rows = initial.clone();
         let mut displaced = CatalogPatch::new();
+        let mut removed_subtrees: Vec<(String, String)> = outcomes
+            .iter()
+            .filter_map(|(owner, outcome)| {
+                matches!(outcome, ListingOutcome::Missing)
+                    .then_some((owner.clone(), dir.to_owned()))
+            })
+            .collect();
+        for (owner, outcome) in &outcomes {
+            match outcome {
+                ListingOutcome::Answered(_) => {
+                    displaced
+                        .directories
+                        .push((owner.clone(), dir.to_owned(), true))
+                }
+                ListingOutcome::Missing => {
+                    displaced
+                        .directories
+                        .push((owner.clone(), dir.to_owned(), false))
+                }
+                ListingOutcome::Unreachable => (),
+            }
+        }
         let node_count = outcomes.len();
         let mut answered_count = 0usize;
         let mut unreachable_count = 0usize;
@@ -996,16 +1315,28 @@ impl MetadataCache {
         let mut conflicts = Vec::new();
 
         for (node_id, outcome) in outcomes {
+            let outcome = if matches!(outcome, ListingOutcome::Missing) {
+                ListingOutcome::Answered(Vec::new())
+            } else {
+                outcome
+            };
             match outcome {
                 ListingOutcome::Unreachable => {
                     unreachable_count += 1;
                     let mut count = 0;
                     let mut newly_inaccessible = 0;
-                    for row in rows.values_mut().filter(|r| r.entry.node_id == node_id) {
+                    for row in rows.values_mut().filter(|r| {
+                        r.entry.node_id == node_id || r.contributions.contains_key(&node_id)
+                    }) {
                         count += 1;
-                        newly_inaccessible +=
-                            usize::from(row.entry.availability == Availability::Available);
-                        row.entry.availability = Availability::Inaccessible;
+                        if row.entry.node_id == node_id {
+                            newly_inaccessible +=
+                                usize::from(row.entry.availability == Availability::Available);
+                            row.entry.availability = Availability::Inaccessible;
+                        }
+                        if let Some(entry) = row.contributions.get_mut(&node_id) {
+                            entry.availability = Availability::Inaccessible;
+                        }
                     }
                     self.emit(
                         Some(ctx),
@@ -1019,6 +1350,7 @@ impl MetadataCache {
                         ],
                     );
                 }
+                ListingOutcome::Missing => unreachable!(),
                 ListingOutcome::Answered(children) => {
                     answered_count += 1;
                     let reported: HashSet<_> = children.iter().map(|e| e.path.clone()).collect();
@@ -1026,21 +1358,34 @@ impl MetadataCache {
                     // so an out-of-band rename can reuse the old inode.
                     let previous: HashMap<_, _> = rows
                         .values()
-                        .filter(|r| {
-                            r.entry.node_id == node_id && r.entry.kind != FsEntryKind::Directory
-                        })
-                        .map(|r| (r.entry.guid.clone(), r.entry.clone()))
+                        .filter_map(|r| r.contributions.get(&node_id))
+                        .filter(|entry| entry.kind != FsEntryKind::Directory)
+                        .map(|entry| (entry.guid.clone(), entry.clone()))
                         .collect();
                     let stale: Vec<_> = rows
                         .values()
                         .filter(|r| {
-                            r.entry.node_id == node_id || r.directory_owners.contains(&node_id)
+                            r.entry.node_id == node_id
+                                || r.directory_owners.contains(&node_id)
+                                || r.contributions.contains_key(&node_id)
                         })
                         .filter(|r| !reported.contains(r.entry.path.as_str()))
                         .map(|r| r.entry.path.clone())
                         .collect();
                     for path in stale {
                         let row = rows.remove(&path).unwrap();
+                        let was_directory = row
+                            .contributions
+                            .get(&node_id)
+                            .map(|entry| entry.kind == FsEntryKind::Directory)
+                            .unwrap_or_else(|| {
+                                (row.entry.node_id == node_id
+                                    && row.entry.kind == FsEntryKind::Directory)
+                                    || row.directory_owners.contains(&node_id)
+                            });
+                        if was_directory {
+                            removed_subtrees.push((node_id.clone(), path.clone()));
+                        }
                         if let Some(survivor) = remove_owner(row, &node_id) {
                             rows.insert(path, survivor);
                         } else {
@@ -1053,9 +1398,56 @@ impl MetadataCache {
                         if !seen.insert(child.path.clone()) {
                             continue;
                         }
+                        let collides = rows
+                            .get(&child.path)
+                            .is_some_and(|known| known.entry.node_id != node_id);
+                        let prior_collision = if collides
+                            && child.kind != FsEntryKind::Directory
+                            && !child.guid.is_empty()
+                        {
+                            previous
+                                .get(&child.guid)
+                                .cloned()
+                                .or_else(|| {
+                                    self.try_lookup_guid(Some(ctx), &node_id, &child.guid)
+                                        .ok()
+                                        .flatten()
+                                })
+                                .filter(|old| {
+                                    old.path != child.path
+                                        && !reported.contains(old.path.as_str())
+                                        && !displaced.contains_key(&old.path)
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(prior) = &prior_collision
+                            && !initial.contains_key(&prior.path)
+                        {
+                            let old = match self.current_row(Some(ctx), &prior.path) {
+                                Ok(Some(row)) => row,
+                                Ok(None) => continue,
+                                Err(_) => return Vec::new(),
+                            };
+                            displaced.insert(prior.path.clone(), remove_owner(old, &node_id));
+                        }
                         if let Some(known) = rows.get_mut(&child.path)
                             && known.entry.node_id != node_id
                         {
+                            let mut contribution = child.clone();
+                            contribution.inode =
+                                if let Some(old) = known.contributions.get(&node_id) {
+                                    old.inode
+                                } else if child.kind == FsEntryKind::Directory
+                                    && known.entry.kind == FsEntryKind::Directory
+                                {
+                                    known.entry.inode
+                                } else if let Some(prior) = prior_collision {
+                                    prior.inode
+                                } else {
+                                    self.alloc_inode()
+                                };
+                            known.contributions.insert(node_id.clone(), contribution);
                             if child.kind == FsEntryKind::Directory
                                 && known.entry.kind == FsEntryKind::Directory
                             {
@@ -1088,10 +1480,14 @@ impl MetadataCache {
                             None
                         };
                         if let Some(prior) = &prior
-                            && rows.remove(&prior.path).is_none()
                             && !initial.contains_key(&prior.path)
                         {
-                            displaced.insert(prior.path.clone(), None);
+                            let old = match self.current_row(Some(ctx), &prior.path) {
+                                Ok(Some(row)) => row,
+                                Ok(None) => continue,
+                                Err(_) => return Vec::new(),
+                            };
+                            displaced.insert(prior.path.clone(), remove_owner(old, &node_id));
                         }
                         let existing = rows.get(&child.path);
                         if child.availability == Availability::Available
@@ -1120,6 +1516,38 @@ impl MetadataCache {
                         );
                     }
                 }
+            }
+        }
+        for (owner, subtree) in removed_subtrees {
+            displaced
+                .directories
+                .push((owner.clone(), subtree.clone(), false));
+            let Ok(descendants) = self.rows_under(Some(ctx), &subtree, false) else {
+                return Vec::new();
+            };
+            for (path, original) in descendants {
+                if initial.contains_key(&path) || path == "/" {
+                    continue;
+                }
+                let current = displaced
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| Some(original.clone()));
+                let survivor = current.and_then(|row| remove_owner(row, &owner));
+                if survivor.as_ref() != Some(&original) {
+                    displaced.insert(path, survivor);
+                }
+            }
+        }
+        for row in rows.values() {
+            if row.contributions.len() > 1
+                && row
+                    .contributions
+                    .values()
+                    .any(|entry| entry.kind != FsEntryKind::Directory)
+                && !conflicts.contains(&row.entry.path)
+            {
+                conflicts.push(row.entry.path.clone());
             }
         }
         let mut patch = displaced;
@@ -1204,12 +1632,8 @@ fn add_owner(owners: &mut Vec<String>, owner: &str) {
     }
 }
 
-fn remove_owner(mut row: CatalogRow, owner: &str) -> Option<CatalogRow> {
-    row.directory_owners.retain(|id| id != owner);
-    if row.entry.node_id == owner {
-        row.entry.node_id = row.directory_owners.first()?.clone();
-    }
-    Some(row)
+fn remove_owner(row: CatalogRow, owner: &str) -> Option<CatalogRow> {
+    row.remove_owner(owner)
 }
 
 #[cfg(test)]

@@ -70,7 +70,9 @@ impl CatalogWriter {
                                         event.operation = Some(operation.into());
                                         event.fields.insert(
                                             "changes".into(),
-                                            serde_json::json!(changes.len()),
+                                            serde_json::json!(
+                                                changes.len() + changes.directories.len()
+                                            ),
                                         );
                                         logger.emit_in(&context, event);
                                     }

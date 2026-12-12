@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fuser::RenameFlags;
 use tokio::runtime::Runtime;
@@ -221,6 +221,27 @@ pub trait StoreApi: Send + Sync {
     }
 
     fn ensure_listed_in(&self, ctx: &OperationContext, dir: &str) -> Result<(), StoreError>;
+    /// Mutations must not rely on a cached browsing snapshot.
+    fn ensure_listed_direct_in(&self, ctx: &OperationContext, dir: &str) -> Result<(), StoreError> {
+        self.ensure_listed_in(ctx, dir)
+    }
+    fn list_direct_in(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+    ) -> Result<Vec<StoreChild>, StoreError> {
+        self.ensure_listed_direct_in(ctx, path)?;
+        Ok(self.get_children_in(ctx, path))
+    }
+    fn fresh_attr_in(
+        &self,
+        _ctx: &OperationContext,
+        _path: &str,
+    ) -> Result<Option<FileAttrData>, StoreError> {
+        Ok(None)
+    }
+    /// Fence and invalidate browsing metadata after a successful descriptor mutation.
+    fn mutation_inode_in(&self, _ctx: &OperationContext, _inode: u64) {}
     fn get_children_in(&self, ctx: &OperationContext, path: &str) -> Vec<StoreChild>;
     fn readlink_in(&self, _ctx: &OperationContext, _path: &str) -> Result<Vec<u8>, StoreError> {
         Err(StoreError::Unsupported("readlink".into()))
@@ -487,6 +508,26 @@ impl Store {
         let backing = Arc::new(Backing::open(backing_path, &node.node_id)?);
         backing.reject_fuse_mount()?;
         Self::new_with_backing(nodes, backing, None, None, None)
+    }
+
+    /// Pin a local backing and enable the configured persistent catalog and fast cache.
+    pub fn new_local_with_cache(
+        nodes: &[(String, String)],
+        node: FsNode,
+        backing_path: &Path,
+        db_path: &Path,
+        cache_ttl: Duration,
+        cache_max_entries: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let backing = Arc::new(Backing::open(backing_path, &node.node_id)?);
+        backing.reject_fuse_mount()?;
+        Self::new_with_backing(
+            nodes,
+            backing,
+            Some(db_path),
+            Some(cache_ttl),
+            Some(cache_max_entries),
+        )
     }
 
     pub(crate) fn new_with_backing(
@@ -826,6 +867,7 @@ impl Store {
             nodes.remove(index);
             let generation = generations.entry(id.to_owned()).or_default();
             *generation = generation.wrapping_add(1);
+            self.metadata_cache.lock().unwrap().invalidate_all_fresh();
         }
     }
 
@@ -861,6 +903,7 @@ impl Store {
         }
         let generation = generations.entry(node_id.to_owned()).or_default();
         *generation = generation.wrapping_add(1);
+        self.metadata_cache.lock().unwrap().invalidate_all_fresh();
         Ok(())
     }
 
@@ -922,9 +965,9 @@ impl Store {
         ctx: &OperationContext,
         dir: &str,
         force: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<HashMap<String, u64>>, StoreError> {
         if !force && self.listed.lock().unwrap().contains(dir) {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut outcomes: Vec<(String, ListingOutcome)> = Vec::new();
@@ -1004,6 +1047,12 @@ impl Store {
                         .collect::<Vec<_>>();
                     outcomes.push((conn.node_id.clone(), ListingOutcome::Answered(children)));
                 }
+                Some(Err(status)) if status.code() == tonic::Code::NotFound => {
+                    // A reachable owner without this directory contributes no
+                    // children; do not retain its previous listing as offline.
+                    conn.touch();
+                    outcomes.push((conn.node_id.clone(), ListingOutcome::Missing));
+                }
                 Some(Err(_)) | None => {
                     outcomes.push((conn.node_id.clone(), ListingOutcome::Unreachable));
                 }
@@ -1013,39 +1062,58 @@ impl Store {
         // Lock only after the network calls are done.
         // No configured remote nodes is normal in local-passthrough mode.
         if outcomes.is_empty() && self.local_node_enabled {
-            return Ok(());
+            return Ok(Some(HashMap::new()));
         }
         let mut generations = self.peer_generation.lock().unwrap();
         outcomes.retain(|(node, _)| {
             generations.get(node).copied().unwrap_or(0)
                 == observed_generations.get(node).copied().unwrap_or(0)
         });
-        let any_answered = outcomes
-            .iter()
-            .any(|(_, outcome)| matches!(outcome, ListingOutcome::Answered(_)));
+        let any_answered = outcomes.iter().any(|(_, outcome)| {
+            matches!(
+                outcome,
+                ListingOutcome::Answered(_) | ListingOutcome::Missing
+            )
+        });
+        let complete = outcomes.len() == nodes.len()
+            && outcomes
+                .iter()
+                .all(|(_, outcome)| !matches!(outcome, ListingOutcome::Unreachable));
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
         for (node, outcome) in &outcomes {
-            if matches!(outcome, ListingOutcome::Answered(_)) {
+            if matches!(
+                outcome,
+                ListingOutcome::Answered(_) | ListingOutcome::Missing
+            ) {
                 let generation = generations.entry(node.clone()).or_default();
                 *generation = generation.wrapping_add(1);
             }
         }
         let conflicts = cache.reconcile_from_in(ctx, dir, outcomes);
         Self::check_admission(&cache)?;
+        let validated = complete.then(|| {
+            nodes
+                .iter()
+                .map(|node| {
+                    (
+                        node.node_id.clone(),
+                        generations.get(&node.node_id).copied().unwrap_or(0),
+                    )
+                })
+                .collect()
+        });
         drop(cache);
-        drop(generations);
-        if !conflicts.is_empty() {
-            for path in &conflicts {
-                eprintln!("punkfs: duplicate name across nodes, refusing to pick one: {path}");
-            }
+        {
             let mut known = self.conflicts.lock().unwrap();
+            known.retain(|path| parent_of(path) != dir);
             known.extend(conflicts);
         }
+        drop(generations);
 
         if any_answered {
             self.listed.lock().unwrap().insert(dir.to_owned());
-            Ok(())
+            Ok(validated)
         } else {
             Err(StoreError::Io("no backing node answered".into()))
         }
@@ -1092,12 +1160,16 @@ impl Store {
         ctx: &OperationContext,
         dir: &str,
     ) -> Result<(), StoreError> {
-        self.fetch_listing(ctx, dir, true)
+        self.fetch_listing(ctx, dir, true).map(|_| ())
     }
 
     /// Forget a cached directory so the next access refetches it.
     fn invalidate(&self, dir: &str) {
         self.listed.lock().unwrap().remove(dir);
+        self.metadata_cache
+            .lock()
+            .unwrap()
+            .invalidate_fresh_directory(dir);
     }
 
     /// Fetch one entry's attributes from the node that owns it.
@@ -1123,6 +1195,58 @@ impl Store {
         ))
     }
 
+    fn owner_generation(&self, owner: &str) -> u64 {
+        self.peer_generation
+            .lock()
+            .unwrap()
+            .get(owner)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn fence_owner_change(&self, path: &str, owner: &str) -> u64 {
+        let mut generations = self.peer_generation.lock().unwrap();
+        let generation = generations.entry(owner.to_owned()).or_default();
+        *generation = generation.wrapping_add(1);
+        let current = *generation;
+        self.metadata_cache
+            .lock()
+            .unwrap()
+            .invalidate_fresh_directory(&parent_of(path));
+        current
+    }
+
+    pub(super) fn store_attr_checked(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        expected: Option<&FsEntry>,
+        owner: &str,
+        generation: u64,
+        attr: &FileAttrData,
+        started: Instant,
+    ) -> Result<bool, StoreError> {
+        let generations = self.peer_generation.lock().unwrap();
+        if generations.get(owner).copied().unwrap_or(0) != generation {
+            if let Some(logger) = crate::telemetry::global() {
+                let mut event = crate::telemetry::Event::new(
+                    crate::telemetry::Severity::Debug,
+                    "metadata_cache",
+                    "attribute refresh superseded by newer work",
+                );
+                event.operation = Some("attribute_refresh".into());
+                logger.emit_in(ctx, event);
+            }
+            return Ok(false);
+        }
+        self.store_attr(ctx, path, expected, owner, attr.clone())?;
+        self.metadata_cache
+            .lock()
+            .unwrap()
+            .mark_attribute_fresh(path, attr, started);
+        Ok(true)
+    }
+
     /// Store the attributes the server just reported for `path`.
     ///
     /// Ownership is preserved from the existing entry when we know it,
@@ -1136,6 +1260,7 @@ impl Store {
         attr: FileAttrData,
     ) -> Result<(), StoreError> {
         let mut tree = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&tree)?;
         let existing = tree
             .try_lookup_by_path(Some(ctx), path)
             .map_err(StoreError::Io)?;
@@ -1265,6 +1390,46 @@ pub(crate) fn entry_from_attr(
 }
 
 impl Store {
+    fn refresh_listing_direct(
+        &self,
+        ctx: &OperationContext,
+        dir: &str,
+        cache_result: bool,
+    ) -> Result<(), StoreError> {
+        let started = Instant::now();
+        let remote = self.fetch_listing(ctx, dir, true);
+        let local_generation = self.local_generation();
+        let local_result = if let Some(local) = self.local.as_deref() {
+            if let Err(error) = &remote {
+                local.log(ctx, "remote_listing", &Err(error.clone()));
+            }
+            local.list_into(self, ctx, dir)
+        } else {
+            remote.as_ref().map(|_| ()).map_err(Clone::clone)
+        };
+        local_result?;
+        if cache_result && let Ok(Some(validated)) = remote {
+            let generations = self.peer_generation.lock().unwrap();
+            let nodes = self.nodes.read().unwrap();
+            let same_peers = nodes.len() == validated.len()
+                && nodes.iter().all(|node| {
+                    validated.get(&node.node_id).is_some_and(|generation| {
+                        *generation == generations.get(&node.node_id).copied().unwrap_or(0)
+                    })
+                });
+            let local_unchanged = self.local.is_none()
+                || generations.get(&self.node.node_id).copied().unwrap_or(0) == local_generation;
+            if same_peers && local_unchanged {
+                let mut cache = self.metadata_cache.lock().unwrap();
+                Self::check_persistence(&cache)?;
+                cache
+                    .mark_directory_fresh(ctx, dir, started)
+                    .map_err(StoreError::Io)?;
+            }
+        }
+        Ok(())
+    }
+
     fn local_generation(&self) -> u64 {
         self.peer_generation
             .lock()
@@ -1278,7 +1443,7 @@ impl Store {
         &self,
         ctx: &OperationContext,
         dir: &str,
-        entries: Vec<FsEntry>,
+        outcome: ListingOutcome,
         observed_generation: u64,
     ) -> Result<(), StoreError> {
         let generations = self.peer_generation.lock().unwrap();
@@ -1287,15 +1452,14 @@ impl Store {
         }
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
-        let conflicts = cache.reconcile_from_in(
-            ctx,
-            dir,
-            vec![(self.node.node_id.clone(), ListingOutcome::Answered(entries))],
-        );
+        let conflicts =
+            cache.reconcile_from_in(ctx, dir, vec![(self.node.node_id.clone(), outcome)]);
         Self::check_admission(&cache)?;
         drop(cache);
-        if !conflicts.is_empty() {
-            self.conflicts.lock().unwrap().extend(conflicts);
+        {
+            let mut known = self.conflicts.lock().unwrap();
+            known.retain(|path| parent_of(path) != dir);
+            known.extend(conflicts);
         }
         Ok(())
     }
@@ -1303,6 +1467,9 @@ impl Store {
         if entry.node_id != self.node.node_id {
             return Err(StoreError::NotPermitted);
         }
+        let mut generations = self.peer_generation.lock().unwrap();
+        let generation = generations.entry(self.node.node_id.clone()).or_default();
+        *generation = generation.wrapping_add(1);
         let mut cache = self.metadata_cache.lock().unwrap();
         Self::check_persistence(&cache)?;
         let path = entry.path.clone();
@@ -1381,12 +1548,10 @@ impl StoreApi for Store {
         path: &str,
     ) -> Result<Option<FsEntry>, StoreError> {
         let mut cache = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&cache)?;
         let entry = cache
             .try_lookup_by_path(Some(ctx), path)
             .map_err(StoreError::Io)?;
-        if entry.is_none() {
-            Self::check_persistence(&cache)?;
-        }
         Ok(entry)
     }
 
@@ -1396,44 +1561,88 @@ impl StoreApi for Store {
         inode: u64,
     ) -> Result<Option<FsEntry>, StoreError> {
         let mut cache = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&cache)?;
         let entry = cache
             .try_lookup_by_inode(Some(ctx), inode)
             .map_err(StoreError::Io)?;
-        if entry.is_none() {
-            Self::check_persistence(&cache)?;
-        }
         Ok(entry)
     }
 
     fn list_in(&self, ctx: &OperationContext, path: &str) -> Result<Vec<StoreChild>, StoreError> {
-        // A backing may be offline; its last known namespace is still visible.
+        {
+            let mut cache = self.metadata_cache.lock().unwrap();
+            Self::check_persistence(&cache)?;
+            if let Some(entries) = cache.fresh_children(ctx, path) {
+                return Ok(entries.into_iter().map(store_child).collect());
+            }
+        }
         let _ = self.ensure_listed_in(ctx, path);
-        self.metadata_cache
-            .lock()
-            .unwrap()
+        let mut cache = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&cache)?;
+        if let Some(entries) = cache.fresh_children(ctx, path) {
+            return Ok(entries.into_iter().map(store_child).collect());
+        }
+        cache
             .try_lookup_children(Some(ctx), path)
             .map(|entries| entries.into_iter().map(store_child).collect())
             .map_err(StoreError::Io)
     }
 
-    /// Fetch and reconcile `dir`.
-    ///
-    /// Always refetches rather than trusting a "we have listed this once"
-    /// flag: the backing storage can change without us, and a stale
-    /// listing would report entries that no longer exist (or hide new
-    /// ones). Correctness first; caching belongs behind a validity check
-    /// we do not have yet.
     fn ensure_listed_in(&self, ctx: &OperationContext, dir: &str) -> Result<(), StoreError> {
-        let Some(local) = self.local.as_deref() else {
-            return self.fetch_listing(ctx, dir, true);
-        };
-        if !self.nodes.read().unwrap().is_empty() {
-            let result = self.fetch_listing(ctx, dir, true);
-            if result.is_err() {
-                local.log(ctx, "remote_listing", &result);
+        {
+            let mut cache = self.metadata_cache.lock().unwrap();
+            Self::check_persistence(&cache)?;
+            if cache.directory_is_fresh(ctx, dir) {
+                return Ok(());
             }
         }
-        local.list_into(self, ctx, dir)
+        self.refresh_listing_direct(ctx, dir, true)
+    }
+
+    fn ensure_listed_direct_in(&self, ctx: &OperationContext, dir: &str) -> Result<(), StoreError> {
+        self.refresh_listing_direct(ctx, dir, false)
+    }
+
+    fn list_direct_in(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+    ) -> Result<Vec<StoreChild>, StoreError> {
+        self.ensure_listed_direct_in(ctx, path)?;
+        let mut cache = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&cache)?;
+        cache
+            .try_lookup_children(Some(ctx), path)
+            .map(|entries| entries.into_iter().map(store_child).collect())
+            .map_err(StoreError::Io)
+    }
+
+    fn fresh_attr_in(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+    ) -> Result<Option<FileAttrData>, StoreError> {
+        let mut cache = self.metadata_cache.lock().unwrap();
+        Self::check_persistence(&cache)?;
+        Ok(cache.fresh_attribute(ctx, path))
+    }
+
+    fn mutation_inode_in(&self, ctx: &OperationContext, inode: u64) {
+        let mut generations = self.peer_generation.lock().unwrap();
+        let mut cache = self.metadata_cache.lock().unwrap();
+        match cache.try_lookup_by_inode(Some(ctx), inode) {
+            Ok(Some(entry)) => {
+                let generation = generations.entry(entry.node_id).or_default();
+                *generation = generation.wrapping_add(1);
+                cache.invalidate_fresh_directory(&parent_of(&entry.path));
+            }
+            _ => {
+                for generation in generations.values_mut() {
+                    *generation = generation.wrapping_add(1);
+                }
+                cache.invalidate_all_fresh();
+            }
+        }
     }
 
     /// Children as (inode, name, kind). A server error is reported to the
@@ -1456,7 +1665,7 @@ impl StoreApi for Store {
                 _ => StoreError::NotPermitted,
             });
         };
-        self.ensure_listed_in(ctx, &parent_of(path))?;
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         let _claim = self
             .control
             .get()
@@ -1513,7 +1722,7 @@ impl StoreApi for Store {
         flags: i32,
     ) -> Result<(u64, FileDescription), StoreError> {
         let local = self.local.as_ref().ok_or(StoreError::Local(libc::ENOSYS))?;
-        self.ensure_listed_in(ctx, &parent_of(path))?;
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         let _claim = self
             .control
             .get()
@@ -1650,8 +1859,15 @@ impl StoreApi for Store {
         offset: u64,
         data: &[u8],
     ) -> Result<u32, StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         if let Some(local) = self.local_for(ctx, path)? {
-            return local.write(ctx, path, offset, data);
+            let written = local.write(ctx, path, offset, data)?;
+            if written > 0
+                && let Some(inode) = self.get_inode(path)
+            {
+                self.mutation_inode_in(ctx, inode);
+            }
+            return Ok(written);
         }
         self.require_reachable(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
@@ -1671,6 +1887,11 @@ impl StoreApi for Store {
             .into_inner()
             .written;
         self.conn_for(&node_id)?.touch();
+        if written > 0
+            && let Some(inode) = self.get_inode(path)
+        {
+            self.mutation_inode_in(ctx, inode);
+        }
         Ok(written)
     }
 
@@ -1754,8 +1975,13 @@ impl StoreApi for Store {
         value: &[u8],
         flags: i32,
     ) -> Result<(), StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         if let Some(local) = self.local_for(ctx, path)? {
-            return local.set_xattr(ctx, path, name, value, flags);
+            local.set_xattr(ctx, path, name, value, flags)?;
+            if let Some(inode) = self.get_inode(path) {
+                self.mutation_inode_in(ctx, inode);
+            }
+            return Ok(());
         }
         self.require_reachable(ctx, path)?;
         let (node, mut client) = self.client_for(ctx, path)?;
@@ -1772,6 +1998,9 @@ impl StoreApi for Store {
             |_| None,
         ))?;
         self.conn_for(&node)?.touch();
+        if let Some(inode) = self.get_inode(path) {
+            self.mutation_inode_in(ctx, inode);
+        }
         Ok(())
     }
     fn remove_xattr_in(
@@ -1780,8 +2009,13 @@ impl StoreApi for Store {
         path: &str,
         name: &[u8],
     ) -> Result<(), StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         if let Some(local) = self.local_for(ctx, path)? {
-            return local.remove_xattr(ctx, path, name);
+            local.remove_xattr(ctx, path, name)?;
+            if let Some(inode) = self.get_inode(path) {
+                self.mutation_inode_in(ctx, inode);
+            }
+            return Ok(());
         }
         self.require_reachable(ctx, path)?;
         let (node, mut client) = self.client_for(ctx, path)?;
@@ -1798,6 +2032,9 @@ impl StoreApi for Store {
             |_| None,
         ))?;
         self.conn_for(&node)?.touch();
+        if let Some(inode) = self.get_inode(path) {
+            self.mutation_inode_in(ctx, inode);
+        }
         Ok(())
     }
 
@@ -1807,12 +2044,19 @@ impl StoreApi for Store {
         path: &str,
         changes: SetattrChanges,
     ) -> Result<FileAttrData, StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         if let Some(local) = self.local_for(ctx, path)? {
-            return local.setattr(self, ctx, path, changes);
+            let attr = local.setattr(self, ctx, path, changes)?;
+            if let Some(inode) = self.get_inode(path) {
+                self.mutation_inode_in(ctx, inode);
+            }
+            return Ok(attr);
         }
         self.require_reachable(ctx, path)?;
         let expected = self.catalog_path_in(ctx, path)?;
         let (node_id, mut client) = self.client_for(ctx, path)?;
+        let generation = self.owner_generation(&node_id);
+        let started = Instant::now();
         let resp = self.rt.block_on(rpc(
             client.set_attr(ctx.request(SetAttrRequest {
                 path: path.to_owned(),
@@ -1833,7 +2077,18 @@ impl StoreApi for Store {
         self.conn_for(&node_id)?.touch();
 
         let attr = attr_from_proto(resp.into_inner().attr.unwrap_or_default());
-        self.store_attr(ctx, path, expected.as_ref(), &node_id, attr.clone())?;
+        let changed_generation = self.fence_owner_change(path, &node_id);
+        if changed_generation == generation.wrapping_add(1) {
+            self.store_attr_checked(
+                ctx,
+                path,
+                expected.as_ref(),
+                &node_id,
+                changed_generation,
+                &attr,
+                started,
+            )?;
+        }
         Ok(attr)
     }
 
@@ -1842,8 +2097,26 @@ impl StoreApi for Store {
             return local.refresh(self, ctx, path);
         }
         let expected = self.catalog_path_in(ctx, path)?;
+        let owner = self.node_of(ctx, path)?;
+        let generation = self.owner_generation(&owner);
+        let started = Instant::now();
         let (node, attr) = self.getattr(ctx, path)?;
-        self.store_attr(ctx, path, expected.as_ref(), &node, attr.clone())?;
+        if node != owner {
+            return Err(StoreError::Io(
+                "owner changed during attribute refresh".into(),
+            ));
+        }
+        if !self.store_attr_checked(
+            ctx,
+            path,
+            expected.as_ref(),
+            &owner,
+            generation,
+            &attr,
+            started,
+        )? {
+            return Err(StoreError::Io("attribute refresh superseded".into()));
+        }
         Ok(attr)
     }
 
@@ -1883,6 +2156,7 @@ impl StoreApi for Store {
     }
 
     fn unlink_in(&self, ctx: &OperationContext, path: &str) -> Result<(), StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
         if let Some(local) = self.local_for(ctx, path)? {
             return local.unlink(self, ctx, path);
         }
@@ -1913,6 +2187,14 @@ impl StoreApi for Store {
     }
 
     fn rmdir_in(&self, ctx: &OperationContext, path: &str) -> Result<(), StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(path))?;
+        if self
+            .catalog_path_in(ctx, path)?
+            .is_some_and(|entry| entry.kind == FsEntryKind::Directory)
+            && !self.list_direct_in(ctx, path)?.is_empty()
+        {
+            return Err(StoreError::Local(libc::ENOTEMPTY));
+        }
         if let Some(local) = self.local_for(ctx, path)? {
             return local.rmdir(self, ctx, path);
         }
@@ -1938,6 +2220,10 @@ impl StoreApi for Store {
         new: &str,
         flags: RenameFlags,
     ) -> Result<(), StoreError> {
+        self.ensure_listed_direct_in(ctx, &parent_of(old))?;
+        if parent_of(old) != parent_of(new) {
+            self.ensure_listed_direct_in(ctx, &parent_of(new))?;
+        }
         self.check_conflict(new)?;
         let local_source = self.local_for(ctx, old)?;
         if let Some(local) = local_source {

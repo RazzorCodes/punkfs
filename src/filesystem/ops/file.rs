@@ -20,6 +20,9 @@ pub(crate) fn open_reply_flags(flags: i32) -> FopenFlags {
 pub(crate) fn open(fs: &Fs, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
     match fs.open_description(ino, flags.0) {
         Ok(fh) => {
+            if flags.0 & libc::O_TRUNC != 0 {
+                fs.store.mutation_inode_in(&fs.context, ino.0);
+            }
             fs.complete("open", None, None);
             reply.opened(fh, open_reply_flags(flags.0))
         }
@@ -82,6 +85,9 @@ pub(crate) fn write(
         .and_then(|file| Ok(file.write(&fs.context, offset, data, flags)?))
     {
         Ok(count) => {
+            if count > 0 {
+                fs.store.mutation_inode_in(&fs.context, ino.0);
+            }
             fs.complete("write", None, Some(count as usize));
             reply.written(count)
         }
