@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="270" viewBox="0 0 960 270" role="img" aria-label="A folder breaking into computer-like shards">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#130d2b" /><stop offset="1" stop-color="#261039" />
+    </linearGradient>
+    <linearGradient id="folder" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#3b2864" /><stop offset="1" stop-color="#211b46" />
+    </linearGradient>
+    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffb486" /><stop offset="1" stop-color="#e746a9" />
+    </linearGradient>
+    <clipPath id="sun-clip"><circle cx="480" cy="112" r="95" /></clipPath>
+  </defs>
+  <style>
+    .grid { fill: none; stroke: #55f3e5; stroke-width: 1; opacity: .12; }
+    .shard { fill: #242042; stroke: #68f7e7; stroke-width: 2; stroke-linejoin: round; }
+    .detail { fill: none; stroke: #b87ad5; stroke-width: 2; stroke-linecap: round; }
+    .led { fill: #ff80c8; animation: glow 4s ease-in-out infinite; }
+    .led.b { animation-delay: -1.3s; }
+    .led.c { animation-delay: -2.6s; }
+    @keyframes glow { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .led { animation: none; } }
+  </style>
+  <rect width="960" height="270" fill="url(#sky)" />
+
+  <!-- A striped sunset and perspective grid give the folder a vaporwave backdrop. -->
+  <g clip-path="url(#sun-clip)" opacity=".7">
+    <rect x="385" y="17" width="190" height="190" fill="url(#sun)" />
+    <path d="M385 142 H575 M385 153 H575 M385 166 H575 M385 181 H575 M385 198 H575" stroke="#1a1030" stroke-width="5" />
+  </g>
+  <path class="grid" d="M0 208 H960 M0 224 H960 M0 245 H960 M0 268 H960 M480 192 L60 270 M480 192 L200 270 M480 192 L340 270 M480 192 V270 M480 192 L620 270 M480 192 L760 270 M480 192 L900 270" />
+  <path d="M105 41 H255 M705 41 H855 M105 46 H170 M790 46 H855" fill="none" stroke="#e769c5" stroke-width="1" opacity=".4" />
+
+  <!-- One directory, fractured along its lower edge. -->
+  <path d="M344 59 V42 Q344 35 351 35 H415 L430 49 H609 Q616 49 616 56 V78 H344 Z" fill="#30204d" stroke="#f77dcf" stroke-width="2" />
+  <path d="M344 62 H616 V154 L594 169 L570 159 L548 173 L519 157 L494 174 L466 159 L437 174 L408 158 L380 172 L344 155 Z" fill="url(#folder)" stroke="#70f4e5" stroke-width="2.5" stroke-linejoin="round" />
+  <path d="M354 72 H606" stroke="#f77dcf" opacity=".55" />
+  <text x="480" y="120" text-anchor="middle" fill="#e8dcf0" style="font: 23px ui-monospace, monospace; letter-spacing: 1px;">/punk fs</text>
+  <path d="M434 158 L449 144 M493 173 L501 148 M548 173 L533 143" stroke="#b87ad5" stroke-width="1.5" opacity=".55" />
+
+  <!-- Detached fragments become little machines, each with vents and a power LED. -->
+  <g transform="translate(320 178)">
+    <path class="shard" d="M0 4 L37 -7 L76 7 L80 47 L51 61 L10 50 Z" />
+    <path class="detail" d="M18 19 H58 M20 27 H53 M22 35 H45" />
+    <circle class="led" cx="63" cy="40" r="3" />
+  </g>
+  <g transform="translate(442 186)">
+    <path class="shard" d="M0 0 L24 -11 L55 2 L80 -7 L84 50 L53 62 L17 53 L0 58 Z" />
+    <path class="detail" d="M17 18 H60 M17 26 H55 M17 34 H47" />
+    <circle class="led b" cx="66" cy="39" r="3" />
+  </g>
+  <g transform="translate(568 178)">
+    <path class="shard" d="M0 8 L30 -5 L70 6 L80 1 L74 50 L36 61 L3 47 Z" />
+    <path class="detail" d="M17 19 H60 M17 27 H55 M17 35 H47" />
+    <circle class="led c" cx="63" cy="40" r="3" />
+  </g>
+  <g fill="#ff80c8" opacity=".7">
+    <path d="M412 184 l5 -5 5 5 -5 5z M543 183 l4 -4 4 4 -4 4z" />
+    <rect x="298" y="150" width="3" height="3" /><rect x="660" y="164" width="3" height="3" />
+  </g>
+</svg>

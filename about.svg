@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="270" viewBox="0 0 960 270" role="img" aria-label="A /punk fs folder fracturing into computer-like shards">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#130d2b" /><stop offset="1" stop-color="#261039" />
+    </linearGradient>
+    <linearGradient id="folder" gradientUnits="userSpaceOnUse" x1="344" y1="62" x2="616" y2="216">
+      <stop stop-color="#473069" /><stop offset="1" stop-color="#211b46" />
+    </linearGradient>
+    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffb486" /><stop offset="1" stop-color="#e746a9" />
+    </linearGradient>
+    <clipPath id="sun-clip"><circle cx="480" cy="112" r="95" /></clipPath>
+    <linearGradient id="spectral" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#9ff7ff" stop-opacity=".34" /><stop offset=".55" stop-color="#6d8fff" stop-opacity=".22" /><stop offset="1" stop-color="#d58cff" stop-opacity=".16" />
+    </linearGradient>
+    <filter id="spectral-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="blur" />
+      <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+    </filter>
+  </defs>
+  <style>
+    .grid { fill: none; stroke: #55f3e5; stroke-width: 1; opacity: .12; }
+    .intact { fill: url(#folder); stroke: none; }
+    .folder-edge { fill: none; stroke: #70f4e5; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+    .shard { fill: url(#folder); stroke: #70f4e5; stroke-width: 2.5; stroke-linejoin: round; }
+    .detail { fill: none; stroke: #c28bdc; stroke-width: 1.7; stroke-linecap: round; opacity: .78; }
+    .spectral .shard { fill: url(#spectral); stroke: #b8f7ff; opacity: .8; filter: url(#spectral-glow); }
+    .spectral .detail { stroke: #b8f7ff; opacity: .55; }
+    .led { fill: #ff80c8; animation: glow 4s ease-in-out infinite; }
+    .led.red { fill: #ff4d5a; }
+    .led.yellow { fill: #ffe066; }
+    .led.green { fill: #72f1a0; }
+    .led.b { animation-delay: -1.3s; }
+    .led.c { animation-delay: -2.6s; }
+    @keyframes glow { 0%, 100% { opacity: .5; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .led { animation: none; } }
+  </style>
+  <rect width="960" height="270" fill="url(#sky)" />
+  <g clip-path="url(#sun-clip)" opacity=".7">
+    <rect x="385" y="17" width="190" height="190" fill="url(#sun)" />
+    <path d="M385 142 H575 M385 153 H575 M385 166 H575 M385 181 H575 M385 198 H575" stroke="#1a1030" stroke-width="5" />
+  </g>
+  <path class="grid" d="M0 208 H960 M0 224 H960 M0 245 H960 M0 268 H960 M480 192 L60 270 M480 192 L200 270 M480 192 L340 270 M480 192 V270 M480 192 L620 270 M480 192 L760 270 M480 192 L900 270" />
+  <path d="M705 41 H855 M790 46 H855" fill="none" stroke="#e769c5" stroke-width="1" opacity=".4" />
+  <text x="108" y="58" fill="#70f4e5" style="font: 20px ui-monospace, monospace;">&gt; _</text>
+  <path d="M344 59 V42 Q344 35 351 35 H415 L430 49 H609 Q616 49 616 56 V78 H344 Z" fill="#30204d" stroke="#f77dcf" stroke-width="2" />
+  <g id="folder-upper">
+    <path class="intact" d="M344 62 L411.84 62 L415.61 105.68 L379.55 125.66 L344 122.69 Z M411.84 62 L492.44 62 L487.84 107.39 L455.4 122.76 L441.39 121.79 L415.61 105.68 Z M492.44 62 L562.02 62 L565.15 111.21 L536.96 128.39 L521.05 128.39 L487.84 107.39 Z M562.02 62 L616 62 L616 121.78 L600.14 123.57 L565.15 111.21 Z" />
+    <path class="folder-edge" d="M344 62 L411.84 62 M415.61 105.68 L379.55 125.66 M379.55 125.66 L344 122.69 M344 122.69 L344 62 M411.84 62 L492.44 62 M487.84 107.39 L455.4 122.76 M455.4 122.76 L441.39 121.79 M441.39 121.79 L415.61 105.68 M492.44 62 L562.02 62 M565.15 111.21 L536.96 128.39 M536.96 128.39 L521.05 128.39 M521.05 128.39 L487.84 107.39 M562.02 62 L616 62 M616 62 L616 121.78 M616 121.78 L600.14 123.57 M600.14 123.57 L565.15 111.21" />
+    <path d="M356 72 H604" stroke="#f77dcf" opacity=".45" />
+    <text x="480" y="95" text-anchor="middle" fill="#e8dcf0" style="font: 23px ui-monospace, monospace; letter-spacing: 1px;">/punk fs</text>
+  </g>
+  <!-- Each shard is an exact cell of the original folder body. -->
+  <g transform="translate(-32 8) rotate(23.52 365.63 172.81)">
+    <path class="shard" d="M394.61 216 L344 216 L344 122.69 L379.55 125.66 Z" />
+    <path class="detail" d="M354 158.81 H377.08" />
+    <path class="detail" d="M354 166.81 H378.41" />
+    <path class="detail" d="M354 174.81 H379.74" />
+    <circle class="led yellow" cx="377.8" cy="190.95" r="2.8" />
+  </g>
+  <g class="spectral" transform="translate(-18 11) rotate(16.65 407.27 153.14)">
+    <path class="shard" d="M405.15 216 L394.61 216 L379.55 125.66 L415.61 105.68 L441.39 121.79 Z" />
+    <path class="detail" d="M391.8 139.14 H422.8" />
+    <path class="detail" d="M393.13 147.14 H423.64" />
+    <path class="detail" d="M394.46 155.14 H420.56" />
+    <circle class="led red b" cx="406.38" cy="179.54" r="2.8" />
+  </g>
+  <g transform="translate(-7 13) rotate(7.45 444.7 179.8)">
+    <path class="shard" d="M479.82 216 L405.15 216 L441.39 121.79 L455.4 122.76 Z" />
+    <path class="detail" d="M434.46 165.8 H458.67" />
+    <path class="detail" d="M431.38 173.8 H460.77" />
+    <path class="detail" d="M428.31 181.8 H459.31" />
+    <circle class="led green c" cx="459.45" cy="195.01" r="2.8" />
+  </g>
+  <g transform="translate(1 13) rotate(-1.82 487.79 155.36)">
+    <path class="shard" d="M494.56 216 L479.82 216 L455.4 122.76 L487.84 107.39 L521.05 128.39 Z" />
+    <path class="detail" d="M470.27 141.36 H501.27" />
+    <path class="detail" d="M472.37 149.36 H503.37" />
+    <path class="detail" d="M474.46 157.36 H504.29" />
+    <circle class="led yellow" cx="490.63" cy="180.83" r="2.8" />
+  </g>
+  <g class="spectral" transform="translate(12 14) rotate(-10.91 532.38 181.83)">
+    <path class="shard" d="M571.2 216 L494.56 216 L521.05 128.39 L536.96 128.39 L570.45 205.21 Z" />
+    <path class="detail" d="M519.12 167.83 H546.15" />
+    <path class="detail" d="M516.7 175.83 H547.7" />
+    <path class="detail" d="M514.29 183.83 H545.29" />
+    <circle class="led red b" cx="548.69" cy="196.18" r="2.8" />
+  </g>
+  <g transform="translate(25 10) rotate(-20.53 568.91 147.4)">
+    <path class="shard" d="M570.45 205.21 L536.96 128.39 L565.15 111.21 L600.14 123.57 Z" />
+    <path class="detail" d="M549.15 133.4 H580.15" />
+    <path class="detail" d="M552.64 141.4 H583.64" />
+    <path class="detail" d="M556.12 149.4 H582.75" />
+    <circle class="led green c" cx="569.56" cy="171.68" r="2.8" />
+  </g>
+  <g transform="translate(39 7) rotate(-23.92 598.53 177.16)">
+    <path class="shard" d="M616 121.78 L616 216 L571.2 216 L570.45 205.21 L600.14 123.57 Z" />
+    <path class="detail" d="M595.74 163.16 H608" />
+    <path class="detail" d="M592.84 171.16 H608" />
+    <path class="detail" d="M589.93 179.16 H608" />
+    <circle class="led yellow" cx="605.87" cy="193.47" r="2.8" />
+  </g>
+</svg>
